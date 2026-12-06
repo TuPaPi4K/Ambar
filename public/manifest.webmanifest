@@ -1,0 +1,18 @@
+{
+  "name": "Ambar",
+  "short_name": "Ambar",
+  "description": "Registro diario de pasantías por notas de voz con redacción técnica asistida por Gemini.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFF8F6",
+  "theme_color": "#FFF8F6",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

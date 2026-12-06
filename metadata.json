@@ -1,0 +1,6 @@
+{
+  "name": "Ámbar — Bitácora de Pasantías",
+  "description": "PWA para registrar actividades diarias de pasantías mediante notas de voz transcritas y redactadas técnicamente con Gemini, con historial filtrable y exportación a Markdown.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
