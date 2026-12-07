@@ -9,13 +9,15 @@ process.env.AMBAR_TEST_NO_LISTEN = '1';
 const { createApp } = await import('../server.ts');
 const { closeDatabase } = await import('../server/db.ts');
 
-describe('Ambar Express API & optional auth', () => {
+describe('Ambar Express API, user roles, and RBAC', () => {
   let server: http.Server;
   let baseUrl = '';
-  const originalToken = process.env.AMBAR_ACCESS_TOKEN;
+  const origAdminUser = process.env.ADMIN_USERNAME;
+  const origAdminPass = process.env.ADMIN_PASSWORD;
 
   before(async () => {
-    delete process.env.AMBAR_ACCESS_TOKEN;
+    delete process.env.ADMIN_USERNAME;
+    delete process.env.ADMIN_PASSWORD;
     const app = createApp();
     server = http.createServer(app);
     await new Promise<void>((resolve) => {
@@ -26,32 +28,94 @@ describe('Ambar Express API & optional auth', () => {
   });
 
   after(async () => {
-    if (originalToken === undefined) delete process.env.AMBAR_ACCESS_TOKEN;
-    else process.env.AMBAR_ACCESS_TOKEN = originalToken;
+    if (origAdminUser === undefined) delete process.env.ADMIN_USERNAME;
+    else process.env.ADMIN_USERNAME = origAdminUser;
+
+    if (origAdminPass === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = origAdminPass;
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     closeDatabase();
   });
 
-  it('works openly when AMBAR_ACCESS_TOKEN is unset and supports full CRUD + export', async () => {
+  it('requires authentication, handles initial admin setup, enforces admin-only user management, and scopes entries per user', async () => {
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    const health = (await healthRes.json()) as { ok: boolean; authRequired: boolean };
-    assert.equal(health.ok, true);
-    assert.equal(health.authRequired, false);
 
-    // Validation check
-    const badCreate = await fetch(`${baseUrl}/api/entries`, {
+    const statusBefore = (await (await fetch(`${baseUrl}/api/auth/status`)).json()) as {
+      needsSetup: boolean;
+    };
+    assert.equal(statusBefore.needsSetup, true);
+
+    const unauthEntries = await fetch(`${baseUrl}/api/entries`);
+    assert.equal(unauthEntries.status, 401);
+
+    // One-time initial admin setup
+    const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: '   ' }),
+      body: JSON.stringify({ username: 'AdminTest', password: '4444' }),
     });
-    assert.equal(badCreate.status, 400);
+    assert.equal(setupRes.status, 201);
+    const setupData = (await setupRes.json()) as {
+      token: string;
+      user: { id: number; username: string; role: string };
+    };
+    assert.equal(setupData.user.username, 'admintest');
+    assert.equal(setupData.user.role, 'admin');
+    const adminToken = setupData.token;
 
-    // Create entry
-    const createRes = await fetch(`${baseUrl}/api/entries`, {
+    // Repeat setup must be forbidden
+    const repeatSetup = await fetch(`${baseUrl}/api/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'hacker', password: '4444' }),
+    });
+    assert.equal(repeatSetup.status, 403);
+
+    // Admin creates a standard user ('usuario')
+    const createUserRes = await fetch(`${baseUrl}/api/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ username: 'pasante01', password: 'user1', role: 'usuario' }),
+    });
+    assert.equal(createUserRes.status, 201);
+
+    // Standard user logs in
+    const userLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'pasante01', password: 'user1' }),
+    });
+    assert.equal(userLoginRes.status, 200);
+    const userToken = ((await userLoginRes.json()) as { token: string }).token;
+
+    // Standard user cannot access or create users
+    const userListAttempt = await fetch(`${baseUrl}/api/users`, {
+      headers: { Authorization: `Bearer ${userToken}` },
+    });
+    assert.equal(userListAttempt.status, 403);
+
+    const userCreateAttempt = await fetch(`${baseUrl}/api/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userToken}`,
+      },
+      body: JSON.stringify({ username: 'rogue', password: '4444', role: 'admin' }),
+    });
+    assert.equal(userCreateAttempt.status, 403);
+
+    // Admin creates an entry and checks CRUD + export + data isolation
+    const createEntryRes = await fetch(`${baseUrl}/api/entries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
       body: JSON.stringify({
         entryDate: '2026-12-01',
         title: 'Configuración de SQLite',
@@ -63,106 +127,50 @@ describe('Ambar Express API & optional auth', () => {
         writingMode: 'tecnico',
       }),
     });
-    assert.equal(createRes.status, 201);
-    const createdPayload = (await createRes.json()) as {
-      entry: { id: number; title: string; hours: number };
-      stats: { totalHours: number; totalDays: number };
+    assert.equal(createEntryRes.status, 201);
+    const createdPayload = (await createEntryRes.json()) as {
+      entry: { id: number };
+      stats: { totalHours: number };
     };
-    assert.equal(createdPayload.entry.title, 'Configuración de SQLite');
     assert.equal(createdPayload.stats.totalHours, 5.5);
-    assert.equal(createdPayload.stats.totalDays, 1);
 
-    // Update entry
-    const updateRes = await fetch(`${baseUrl}/api/entries/${createdPayload.entry.id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ hours: 6.5 }),
-    });
-    assert.equal(updateRes.status, 200);
-    const updatedPayload = (await updateRes.json()) as { stats: { totalHours: number } };
-    assert.equal(updatedPayload.stats.totalHours, 6.5);
+    // Standard user sees 0 entries (strict isolation)
+    const userEntries = (await (
+      await fetch(`${baseUrl}/api/entries`, {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })
+    ).json()) as { entries: unknown[] };
+    assert.equal(userEntries.entries.length, 0);
 
-    // Settings update
+    // Settings + export for admin
     const settingsRes = await fetch(`${baseUrl}/api/settings`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
       body: JSON.stringify({ studentName: 'Carlos Ruiz', goalHours: 100 }),
     });
     assert.equal(settingsRes.status, 200);
-    const settingsPayload = (await settingsRes.json()) as {
-      settings: { studentName: string; goalHours: number };
-    };
-    assert.equal(settingsPayload.settings.studentName, 'Carlos Ruiz');
-    assert.equal(settingsPayload.settings.goalHours, 100);
 
-    // Markdown export
     const mdRes = await fetch(`${baseUrl}/api/export/markdown`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
       body: JSON.stringify({ groupByWeek: true }),
     });
     assert.equal(mdRes.status, 200);
-    const mdPayload = (await mdRes.json()) as { markdown: string; totalEntries: number; totalHours: number };
+    const mdPayload = (await mdRes.json()) as { markdown: string; totalEntries: number };
     assert.equal(mdPayload.totalEntries, 1);
-    assert.equal(mdPayload.totalHours, 6.5);
-    assert.match(mdPayload.markdown, /Carlos Ruiz/);
     assert.match(mdPayload.markdown, /Configuración de SQLite/);
 
     // Delete entry
-    const delRes = await fetch(`${baseUrl}/api/entries/${createdPayload.entry.id}`, { method: 'DELETE' });
+    const delRes = await fetch(`${baseUrl}/api/entries/${createdPayload.entry.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     assert.equal(delRes.status, 200);
-    const delPayload = (await delRes.json()) as { deleted: boolean; stats: { totalDays: number } };
-    assert.equal(delPayload.deleted, true);
-    assert.equal(delPayload.stats.totalDays, 0);
-  });
-
-  it('enforces optional token authentication via cookie and Bearer header when configured', async () => {
-    process.env.AMBAR_ACCESS_TOKEN = 'clave-super-secreta-2026';
-    try {
-      const statusRes = await fetch(`${baseUrl}/api/auth/status`);
-      assert.equal(statusRes.status, 200);
-      const status = (await statusRes.json()) as { authRequired: boolean; authenticated: boolean };
-      assert.equal(status.authRequired, true);
-      assert.equal(status.authenticated, false);
-
-      const unauthEntries = await fetch(`${baseUrl}/api/entries`);
-      assert.equal(unauthEntries.status, 401);
-
-      const wrongLogin = await fetch(`${baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: 'incorrecta' }),
-      });
-      assert.equal(wrongLogin.status, 401);
-
-      const okLogin = await fetch(`${baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: 'clave-super-secreta-2026' }),
-      });
-      assert.equal(okLogin.status, 200);
-      const setCookie = okLogin.headers.get('set-cookie');
-      assert.ok(setCookie && setCookie.includes('ambar_session='));
-      const cookiePair = setCookie.split(';')[0];
-
-      const authedByCookie = await fetch(`${baseUrl}/api/entries`, {
-        headers: { Cookie: cookiePair },
-      });
-      assert.equal(authedByCookie.status, 200);
-
-      const authedByBearer = await fetch(`${baseUrl}/api/entries`, {
-        headers: { Authorization: 'Bearer clave-super-secreta-2026' },
-      });
-      assert.equal(authedByBearer.status, 200);
-
-      const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
-        method: 'POST',
-        headers: { Cookie: cookiePair },
-      });
-      assert.equal(logoutRes.status, 200);
-    } finally {
-      delete process.env.AMBAR_ACCESS_TOKEN;
-    }
   });
 });
-

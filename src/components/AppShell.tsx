@@ -1,8 +1,10 @@
 import React from 'react';
 import { formatHoursCompact, formatStopwatch } from '../lib/format.ts';
-import type { InternshipStats, NavTab } from '../types.ts';
+import type { AuthUser, InternshipStats, NavTab } from '../types.ts';
 
 interface AppShellProps {
+  currentUser: AuthUser;
+  onLogout: () => void;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   stats: InternshipStats;
@@ -17,12 +19,10 @@ interface AppShellProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   isOffline?: boolean;
-  authEnabled?: boolean;
-  onLogout?: () => void;
   children: React.ReactNode;
 }
 
-const NAV_ITEMS: Array<{
+const BASE_NAV_ITEMS: Array<{
   id: NavTab;
   label: string;
   mobileLabel: string;
@@ -34,7 +34,16 @@ const NAV_ITEMS: Array<{
   { id: 'ajustes-ia', label: 'Ajustes IA', mobileLabel: 'IA', icon: 'tune' },
 ];
 
+const ADMIN_NAV_ITEM = {
+  id: 'usuarios' as NavTab,
+  label: 'Usuarios',
+  mobileLabel: 'Usuarios',
+  icon: 'group',
+};
+
 export const AppShell: React.FC<AppShellProps> = ({
+  currentUser,
+  onLogout,
   activeTab,
   onSelectTab,
   stats,
@@ -49,13 +58,12 @@ export const AppShell: React.FC<AppShellProps> = ({
   theme,
   onToggleTheme,
   isOffline = false,
-  authEnabled = false,
-  onLogout,
   children,
 }) => {
   const liveTotalHours = stats.totalHours + (trackHours ? stopwatchHoursExact : 0);
   const livePercentage =
     stats.goalHours > 0 ? Math.min(100, Math.round((liveTotalHours / stats.goalHours) * 100)) : 0;
+  const navItems = currentUser.role === 'admin' ? [...BASE_NAV_ITEMS, ADMIN_NAV_ITEM] : BASE_NAV_ITEMS;
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row bg-surface text-on-surface print:block print:bg-white">
@@ -65,49 +73,33 @@ export const AppShell: React.FC<AppShellProps> = ({
           {/* Brand */}
           <div className="flex items-center justify-between gap-gutter-sm px-gutter-xs">
             <div className="flex items-center gap-gutter-sm min-w-0">
-              <div className="w-[36px] h-[36px] rounded-md bg-primary flex items-center justify-center shrink-0">
+              <div className="w-[36px] h-[36px] rounded-xl bg-gradient-to-br from-[#D97706] to-[#903F00] shadow-xs flex items-center justify-center shrink-0">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M12 2.5L19 9.5L12 21.5L5 9.5L12 2.5Z" fill="#FFF1EB" fillOpacity="0.95" />
-                  <path d="M12 2.5L19 9.5H12V2.5Z" fill="#D97706" fillOpacity="0.55" />
+                  <path d="M12 2.5L19 9.5L12 21.5L5 9.5L12 2.5Z" fill="#FFF1EB" fillOpacity="0.96" />
+                  <path d="M12 2.5L19 9.5H12V2.5Z" fill="#FDBA96" fillOpacity="0.6" />
                 </svg>
               </div>
               <div className="flex flex-col min-w-0">
-                <span className="font-headline text-headline-md text-on-surface leading-none">Ambar</span>
+                <span className="font-headline text-headline-md text-on-surface leading-none whitespace-nowrap">Ambar</span>
               </div>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
-              {authEnabled && onLogout && (
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  aria-label="Bloquear sesión"
-                  title="Bloquear sesión"
-                  className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change ease-state-change shrink-0"
-                >
-                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                    lock
-                  </span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                aria-label={theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
-                title={theme === 'dark' ? 'Tema claro' : 'Tema oscuro'}
-                className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change ease-state-change shrink-0"
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  {theme === 'dark' ? 'light_mode' : 'dark_mode'}
-                </span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
+              title={theme === 'dark' ? 'Tema claro' : 'Tema oscuro'}
+              className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change ease-state-change shrink-0"
+            >
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                {theme === 'dark' ? 'light_mode' : 'dark_mode'}
+              </span>
+            </button>
           </div>
 
           {/* Primary Navigation */}
           <nav aria-label="Navegación principal" className="flex flex-col gap-gutter-xs">
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const isActive = activeTab === item.id;
               return (
                 <button
@@ -117,24 +109,24 @@ export const AppShell: React.FC<AppShellProps> = ({
                   aria-current={isActive ? 'page' : undefined}
                   className={`flex items-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-full transition-colors duration-state-change ease-state-change whitespace-nowrap text-left min-h-[40px] ${
                     isActive
-                      ? 'bg-primary text-on-primary'
-                      : 'text-on-surface-variant hover:bg-surface-container'
+                      ? 'bg-primary text-on-primary shadow-xs'
+                      : 'text-on-surface-variant hover:bg-surface-container hover:text-on-surface'
                   }`}
                 >
                   <span
-                    className={`material-symbols-outlined text-[20px] ${isActive ? 'material-symbols-filled' : ''}`}
+                    className={`material-symbols-outlined text-[20px] shrink-0 ${isActive ? 'material-symbols-filled' : ''}`}
                     aria-hidden="true"
                   >
                     {item.icon}
                   </span>
-                  <span className="font-label text-label-lg">{item.label}</span>
+                  <span className="font-label text-label-lg whitespace-nowrap">{item.label}</span>
                 </button>
               );
             })}
           </nav>
         </div>
 
-        {/* Bottom Stack: Integrated Time/Goal Counter + Live Session Timer */}
+        {/* Bottom Stack: Integrated Time/Goal Counter + User Session */}
         <div className="flex flex-col gap-gutter-sm">
           <div className="p-gutter-md rounded-lg bg-surface-container-lowest border border-outline-variant flex flex-col gap-gutter-sm">
             <button
@@ -170,7 +162,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             {trackHours ? (
               <>
                 <div className="flex items-baseline justify-between gap-gutter-sm">
-                  <span className="font-mono text-headline-md text-primary tabular-nums">
+                  <span className="font-mono text-headline-md text-primary tabular-nums whitespace-nowrap">
                     {formatHoursCompact(liveTotalHours)} h
                   </span>
                   <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
@@ -191,7 +183,6 @@ export const AppShell: React.FC<AppShellProps> = ({
                   />
                 </div>
 
-                {/* Live Workday Session Controls */}
                 <div className="pt-gutter-xs border-t border-outline-variant flex items-center justify-between gap-gutter-xs">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
@@ -245,20 +236,45 @@ export const AppShell: React.FC<AppShellProps> = ({
               {stats.totalDays} {stats.totalDays === 1 ? 'día registrado' : 'días registrados'}
             </span>
           </div>
+
+          <div className="px-gutter-md py-gutter-sm rounded-lg bg-surface-container-lowest border border-outline-variant flex items-center justify-between gap-gutter-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="material-symbols-outlined text-[18px] text-primary shrink-0" aria-hidden="true">
+                {currentUser.role === 'admin' ? 'shield_person' : 'person'}
+              </span>
+              <div className="flex flex-col min-w-0">
+                <span className="font-label text-label-sm text-on-surface truncate">{currentUser.username}</span>
+                <span className="font-mono text-[11px] text-on-surface-variant leading-tight">
+                  {currentUser.role === 'admin' ? 'admin' : 'usuario'}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onLogout}
+              title="Cerrar sesión"
+              aria-label="Cerrar sesión"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-surface-container transition-colors shrink-0"
+            >
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                logout
+              </span>
+            </button>
+          </div>
         </div>
       </aside>
 
       {/* Mobile Top Bar */}
       <header className="no-print lg:hidden px-gutter-md py-3 bg-surface border-b border-outline-variant flex items-center justify-between gap-gutter-sm sticky top-0 z-20">
         <div className="flex items-center gap-gutter-sm">
-          <div className="w-[32px] h-[32px] rounded-md bg-primary flex items-center justify-center shrink-0">
+          <div className="w-[32px] h-[32px] rounded-lg bg-gradient-to-br from-[#D97706] to-[#903F00] shadow-xs flex items-center justify-center shrink-0">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M12 2.5L19 9.5L12 21.5L5 9.5L12 2.5Z" fill="#FFF1EB" fillOpacity="0.95" />
-              <path d="M12 2.5L19 9.5H12V2.5Z" fill="#D97706" fillOpacity="0.55" />
+              <path d="M12 2.5L19 9.5L12 21.5L5 9.5L12 2.5Z" fill="#FFF1EB" fillOpacity="0.96" />
+              <path d="M12 2.5L19 9.5H12V2.5Z" fill="#FDBA96" fillOpacity="0.6" />
             </svg>
           </div>
           <div className="flex flex-col">
-            <span className="font-headline text-headline-md text-on-surface leading-none">Ambar</span>
+            <span className="font-headline text-headline-md text-on-surface leading-none whitespace-nowrap">Ambar</span>
           </div>
         </div>
 
@@ -307,19 +323,6 @@ export const AppShell: React.FC<AppShellProps> = ({
               </span>
             )}
           </button>
-          {authEnabled && onLogout && (
-            <button
-              type="button"
-              onClick={onLogout}
-              aria-label="Bloquear sesión"
-              title="Bloquear sesión"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container"
-            >
-              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                lock
-              </span>
-            </button>
-          )}
           <button
             type="button"
             onClick={onToggleTheme}
@@ -328,6 +331,17 @@ export const AppShell: React.FC<AppShellProps> = ({
           >
             <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
               {theme === 'dark' ? 'light_mode' : 'dark_mode'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            title="Cerrar sesión"
+            aria-label="Cerrar sesión"
+            className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-error hover:bg-surface-container"
+          >
+            <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+              logout
             </span>
           </button>
         </div>
@@ -356,9 +370,11 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Mobile Bottom Navigation */}
       <nav
         aria-label="Navegación móvil"
-        className="no-print lg:hidden fixed bottom-0 inset-x-0 z-20 bg-surface-container-lowest border-t border-outline-variant px-gutter-sm py-1.5 grid grid-cols-4 gap-gutter-xs"
+        className={`no-print lg:hidden fixed bottom-0 inset-x-0 z-20 bg-surface-container-lowest border-t border-outline-variant px-gutter-sm py-1.5 grid gap-gutter-xs ${
+          navItems.length === 5 ? 'grid-cols-5' : 'grid-cols-4'
+        }`}
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const isActive = activeTab === item.id;
           return (
             <button

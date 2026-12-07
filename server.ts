@@ -3,22 +3,30 @@ import express from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import {
-  clearSessionCookie,
-  isAuthEnabled,
-  isRequestAuthenticated,
-  requireApiAuth,
-  setSessionCookie,
-  verifyAccessToken,
+  normalizeRole,
+  normalizeUsername,
+  validatePassword,
+  validateUsername,
 } from './server/auth.ts';
 import {
+  authenticateUser,
   clearAllEntries,
   createEntry,
+  createSession,
+  createUserAccount,
   deleteEntry,
+  deleteUserAccount,
+  getAuthStatus,
   getSettings,
   getStats,
+  getUserBySessionToken,
   listEntries,
+  listUsers,
+  revokeSessionToken,
+  setupInitialAdmin,
   updateEntry,
   updateSettings,
+  updateUserAccount,
 } from './server/db.ts';
 import {
   formatGeminiError,
@@ -28,6 +36,43 @@ import {
   transcribeAudioBuffer,
 } from './server/gemini.ts';
 import { buildMarkdownReport, filterEntriesForExport } from './src/lib/exportReport.ts';
+import type { AuthUser } from './src/types.ts';
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: AuthUser;
+  authToken?: string;
+}
+
+function extractBearerToken(req: express.Request): string {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
+
+function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Debes iniciar sesión para continuar.' });
+    return;
+  }
+  const user = getUserBySessionToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Tu sesión expiró o no es válida. Inicia sesión nuevamente.' });
+    return;
+  }
+  req.authUser = user;
+  req.authToken = token;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  if (!req.authUser || req.authUser.role !== 'admin') {
+    res.status(403).json({ error: 'Acceso restringido: solo administradores pueden gestionar usuarios.' });
+    return;
+  }
+  next();
+}
 
 function parseEntryIds(raw: unknown): number[] | undefined {
   if (Array.isArray(raw)) {
@@ -43,6 +88,7 @@ function parseEntryIds(raw: unknown): number[] | undefined {
 }
 
 function handleMarkdownExport(
+  userId: number,
   params: {
     fromDate?: string;
     toDate?: string;
@@ -55,8 +101,8 @@ function handleMarkdownExport(
   },
   res: express.Response
 ) {
-  const settings = getSettings();
-  const filtered = filterEntriesForExport(listEntries(), {
+  const settings = getSettings(userId);
+  const filtered = filterEntriesForExport(listEntries(userId), {
     fromDate: params.fromDate,
     toDate: params.toDate,
     tech: params.tech,
@@ -101,45 +147,180 @@ export function createApp(): express.Express {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      authRequired: isAuthEnabled(),
       models: getConfiguredGeminiModels(),
     });
   });
 
-  app.get('/api/auth/status', (req, res) => {
-    res.json({
-      authRequired: isAuthEnabled(),
-      authenticated: isRequestAuthenticated(req),
-    });
+  app.get('/api/auth/status', (_req, res) => {
+    try {
+      res.json(getAuthStatus());
+    } catch (err) {
+      console.error('Error checking auth status:', err);
+      res.status(500).json({ error: 'No se pudo verificar el estado de autenticación.' });
+    }
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    try {
+      const username = normalizeUsername(req.body?.username);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      const userErr = validateUsername(username);
+      if (userErr) {
+        res.status(400).json({ error: userErr });
+        return;
+      }
+      const passErr = validatePassword(password);
+      if (passErr) {
+        res.status(400).json({ error: passErr });
+        return;
+      }
+
+      const user = setupInitialAdmin(username, password);
+      const token = createSession(user.id);
+      res.status(201).json({ token, user });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'No se pudo configurar el administrador inicial.';
+      const status = message.includes('ya fue configurado') || message.includes('variables de entorno') ? 403 : 400;
+      res.status(status).json({ error: message });
+    }
   });
 
   app.post('/api/auth/login', (req, res) => {
-    if (!isAuthEnabled()) {
-      res.json({ ok: true, authRequired: false, authenticated: true });
-      return;
-    }
-
-    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
-    if (!token || !verifyAccessToken(token)) {
-      res.status(401).json({ error: 'Clave de acceso incorrecta.', authRequired: true });
-      return;
-    }
-
-    setSessionCookie(req, res);
-    res.json({ ok: true, authRequired: true, authenticated: true });
-  });
-
-  app.post('/api/auth/logout', (_req, res) => {
-    clearSessionCookie(res);
-    res.json({ ok: true, authRequired: isAuthEnabled(), authenticated: !isAuthEnabled() });
-  });
-
-  app.use('/api', requireApiAuth);
-
-  app.get('/api/entries', (_req, res) => {
     try {
-      const entries = listEntries();
-      const stats = getStats();
+      const username = normalizeUsername(req.body?.username);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!username || !password) {
+        res.status(400).json({ error: 'Ingresa tu usuario y contraseña.' });
+        return;
+      }
+
+      const user = authenticateUser(username, password);
+      if (!user) {
+        res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+        return;
+      }
+
+      const token = createSession(user.id);
+      res.json({ token, user });
+    } catch (err) {
+      console.error('Error logging in:', err);
+      res.status(500).json({ error: 'No se pudo iniciar sesión.' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (req.authToken) {
+      revokeSessionToken(req.authToken);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
+    try {
+      res.json({ users: listUsers() });
+    } catch (err) {
+      console.error('Error listing users:', err);
+      res.status(500).json({ error: 'No se pudo cargar la lista de usuarios.' });
+    }
+  });
+
+  app.post('/api/users', requireAuth, requireAdmin, (req, res) => {
+    try {
+      const username = normalizeUsername(req.body?.username);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const role = normalizeRole(req.body?.role ?? 'usuario');
+
+      const userErr = validateUsername(username);
+      if (userErr) {
+        res.status(400).json({ error: userErr });
+        return;
+      }
+      const passErr = validatePassword(password);
+      if (passErr) {
+        res.status(400).json({ error: passErr });
+        return;
+      }
+      if (!role) {
+        res.status(400).json({ error: 'Rol inválido. Usa admin o usuario.' });
+        return;
+      }
+
+      const created = createUserAccount({ username, password, role });
+      res.status(201).json({ user: created });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'No se pudo crear el usuario.';
+      const status = message.includes('ya está registrado') ? 409 : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.patch('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        res.status(400).json({ error: 'Identificador de usuario inválido.' });
+        return;
+      }
+
+      const role = req.body?.role !== undefined ? normalizeRole(req.body.role) : undefined;
+      if (req.body?.role !== undefined && !role) {
+        res.status(400).json({ error: 'Rol inválido. Usa admin o usuario.' });
+        return;
+      }
+
+      const password =
+        typeof req.body?.password === 'string' && req.body.password.length > 0 ? req.body.password : undefined;
+      if (password !== undefined) {
+        const passErr = validatePassword(password);
+        if (passErr) {
+          res.status(400).json({ error: passErr });
+          return;
+        }
+      }
+
+      const updated = updateUserAccount(targetId, { role: role ?? undefined, password }, req.authUser!.id);
+      if (!updated) {
+        res.status(404).json({ error: 'Usuario no encontrado.' });
+        return;
+      }
+      res.json({ user: updated });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'No se pudo actualizar el usuario.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        res.status(400).json({ error: 'Identificador de usuario inválido.' });
+        return;
+      }
+
+      const deleted = deleteUserAccount(targetId, req.authUser!.id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Usuario no encontrado.' });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'No se pudo eliminar el usuario.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/entries', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const entries = listEntries(userId);
+      const stats = getStats(userId);
       res.json({ entries, stats });
     } catch (err) {
       console.error('Error listing entries:', err);
@@ -147,8 +328,9 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/entries', (req, res) => {
+  app.post('/api/entries', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
+      const userId = req.authUser!.id;
       const { entryDate, title, hours, activities, technologies, keyLearning, rawTranscript, writingMode } =
         req.body ?? {};
       if (!title || typeof title !== 'string' || !title.trim()) {
@@ -156,7 +338,7 @@ export function createApp(): express.Express {
         return;
       }
       const todayIso = new Date().toISOString().slice(0, 10);
-      const created = createEntry({
+      const created = createEntry(userId, {
         entryDate: typeof entryDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entryDate) ? entryDate : todayIso,
         title,
         hours: Number.isFinite(Number(hours)) ? Number(hours) : 0,
@@ -166,7 +348,7 @@ export function createApp(): express.Express {
         rawTranscript: typeof rawTranscript === 'string' ? rawTranscript : '',
         writingMode,
       });
-      const stats = getStats();
+      const stats = getStats(userId);
       res.status(201).json({ entry: created, stats });
     } catch (err) {
       console.error('Error creating entry:', err);
@@ -174,19 +356,20 @@ export function createApp(): express.Express {
     }
   });
 
-  app.put('/api/entries/:id', (req, res) => {
+  app.put('/api/entries/:id', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
+      const userId = req.authUser!.id;
       const id = Number(req.params.id);
       if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: 'Identificador de entrada inválido.' });
         return;
       }
-      const updated = updateEntry(id, req.body ?? {});
+      const updated = updateEntry(userId, id, req.body ?? {});
       if (!updated) {
         res.status(404).json({ error: 'Entrada no encontrada.' });
         return;
       }
-      const stats = getStats();
+      const stats = getStats(userId);
       res.json({ entry: updated, stats });
     } catch (err) {
       console.error('Error updating entry:', err);
@@ -194,19 +377,20 @@ export function createApp(): express.Express {
     }
   });
 
-  app.delete('/api/entries/:id', (req, res) => {
+  app.delete('/api/entries/:id', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
+      const userId = req.authUser!.id;
       const id = Number(req.params.id);
       if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: 'Identificador de entrada inválido.' });
         return;
       }
-      const deleted = deleteEntry(id);
+      const deleted = deleteEntry(userId, id);
       if (!deleted) {
         res.status(404).json({ error: 'Entrada no encontrada.' });
         return;
       }
-      const stats = getStats();
+      const stats = getStats(userId);
       res.json({ deleted: true, stats });
     } catch (err) {
       console.error('Error deleting entry:', err);
@@ -214,10 +398,11 @@ export function createApp(): express.Express {
     }
   });
 
-  app.delete('/api/entries', (_req, res) => {
+  app.delete('/api/entries', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      clearAllEntries();
-      const stats = getStats();
+      const userId = req.authUser!.id;
+      clearAllEntries(userId);
+      const stats = getStats(userId);
       res.json({ cleared: true, stats });
     } catch (err) {
       console.error('Error clearing entries:', err);
@@ -225,19 +410,21 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/settings', (_req, res) => {
+  app.get('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      res.json({ settings: getSettings(), stats: getStats() });
+      const userId = req.authUser!.id;
+      res.json({ settings: getSettings(userId), stats: getStats(userId) });
     } catch (err) {
       console.error('Error reading settings:', err);
       res.status(500).json({ error: 'No se pudo leer la configuración.' });
     }
   });
 
-  app.put('/api/settings', (req, res) => {
+  app.put('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      const settings = updateSettings(req.body ?? {});
-      const stats = getStats();
+      const userId = req.authUser!.id;
+      const settings = updateSettings(userId, req.body ?? {});
+      const stats = getStats(userId);
       res.json({ settings, stats });
     } catch (err) {
       console.error('Error saving settings:', err);
@@ -245,7 +432,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/ai/transcribe', upload.single('audio'), async (req, res) => {
+  app.post('/api/ai/transcribe', requireAuth, upload.single('audio'), async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
         res.status(400).json({ error: 'No se recibió ningún archivo de audio.' });
@@ -257,7 +444,7 @@ export function createApp(): express.Express {
           ? req.body.entryDate
           : new Date().toISOString().slice(0, 10);
 
-      const settings = getSettings();
+      const settings = getSettings(req.authUser!.id);
       const transcript = await transcribeAudioBuffer(
         req.file.buffer,
         req.file.mimetype || 'audio/webm',
@@ -273,7 +460,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/ai/structure-text', async (req, res) => {
+  app.post('/api/ai/structure-text', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       if (!text) {
@@ -285,7 +472,7 @@ export function createApp(): express.Express {
           ? req.body.entryDate
           : new Date().toISOString().slice(0, 10);
 
-      const settings = getSettings();
+      const settings = getSettings(req.authUser!.id);
       const draft = await structureTranscript(text, settings, entryDate);
       res.json({ draft, transcript: text });
     } catch (err) {
@@ -295,15 +482,16 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/ai/executive-summary', async (req, res) => {
+  app.post('/api/ai/executive-summary', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const userId = req.authUser!.id;
       const fromDate = typeof req.body?.fromDate === 'string' ? req.body.fromDate.trim() : '';
       const toDate = typeof req.body?.toDate === 'string' ? req.body.toDate.trim() : '';
       const tech = typeof req.body?.tech === 'string' ? req.body.tech.trim() : 'all';
       const entryIds = parseEntryIds(req.body?.entryIds);
 
-      const settings = getSettings();
-      const filtered = filterEntriesForExport(listEntries(), { fromDate, toDate, tech, entryIds });
+      const settings = getSettings(userId);
+      const filtered = filterEntriesForExport(listEntries(userId), { fromDate, toDate, tech, entryIds });
       if (filtered.length === 0) {
         res.status(400).json({ error: 'No hay jornadas seleccionadas para resumir.' });
         return;
@@ -323,9 +511,10 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/export/markdown', (req, res) => {
+  app.get('/api/export/markdown', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       handleMarkdownExport(
+        req.authUser!.id,
         {
           fromDate: typeof req.query.from === 'string' ? req.query.from : undefined,
           toDate: typeof req.query.to === 'string' ? req.query.to : undefined,
@@ -343,10 +532,11 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/export/markdown', (req, res) => {
+  app.post('/api/export/markdown', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       const body = req.body ?? {};
       handleMarkdownExport(
+        req.authUser!.id,
         {
           fromDate: typeof body.fromDate === 'string' ? body.fromDate : undefined,
           toDate: typeof body.toDate === 'string' ? body.toDate : undefined,

@@ -1,6 +1,15 @@
 export type WritingMode = 'tecnico' | 'literal' | 'ejecutivo';
 
-export type NavTab = 'grabar' | 'historial' | 'exportar' | 'ajustes-ia';
+export type NavTab = 'grabar' | 'historial' | 'exportar' | 'ajustes-ia' | 'usuarios';
+
+export type UserRole = 'admin' | 'usuario';
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  role: UserRole;
+  createdAt: string;
+}
 
 export interface LogEntry {
   id: number;

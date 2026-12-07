@@ -1,139 +1,86 @@
 import crypto from 'node:crypto';
-import type { NextFunction, Request, Response } from 'express';
+import type { UserRole } from '../src/types.ts';
 
-const SESSION_COOKIE_NAME = 'ambar_session';
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,32}$/;
 
-export function getConfiguredAccessToken(): string {
-  const raw = process.env.AMBAR_ACCESS_TOKEN ?? process.env.AMBAR_ACCESS_KEY ?? '';
-  return raw.trim();
+export function normalizeUsername(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
 }
 
-export function isAuthEnabled(): boolean {
-  return getConfiguredAccessToken().length > 0;
-}
-
-function sha256(value: string): Buffer {
-  return crypto.createHash('sha256').update(value, 'utf8').digest();
-}
-
-export function verifyAccessToken(candidate: string): boolean {
-  const expected = getConfiguredAccessToken();
-  if (!expected) return true;
-  if (!candidate) return false;
-  return crypto.timingSafeEqual(sha256(candidate), sha256(expected));
-}
-
-function signPayload(payloadB64: string, secret: string): string {
-  return crypto.createHmac('sha256', secret).update(payloadB64, 'utf8').digest('base64url');
-}
-
-export function createSessionCookieValue(nowMs = Date.now()): string {
-  const secret = getConfiguredAccessToken();
-  const payload = Buffer.from(JSON.stringify({ exp: nowMs + SESSION_TTL_MS }), 'utf8').toString('base64url');
-  const sig = signPayload(payload, secret);
-  return `${payload}.${sig}`;
-}
-
-export function verifySessionCookieValue(cookieValue: string, nowMs = Date.now()): boolean {
-  const secret = getConfiguredAccessToken();
-  if (!secret || !cookieValue) return false;
-
-  const dotIdx = cookieValue.indexOf('.');
-  if (dotIdx <= 0) return false;
-
-  const payloadB64 = cookieValue.slice(0, dotIdx);
-  const sig = cookieValue.slice(dotIdx + 1);
-  if (!payloadB64 || !sig) return false;
-
-  const expectedSig = signPayload(payloadB64, secret);
-  if (!crypto.timingSafeEqual(sha256(sig), sha256(expectedSig))) {
-    return false;
+export function validateUsername(username: string): string | null {
+  if (!username) {
+    return 'Ingresa un nombre de usuario.';
   }
+  if (!USERNAME_REGEX.test(username)) {
+    return 'El usuario debe tener entre 3 y 32 caracteres (letras, números, ".", "_" o "-").';
+  }
+  return null;
+}
+
+export function validatePassword(password: unknown): string | null {
+  if (typeof password !== 'string' || password.length < 4) {
+    return 'La contraseña debe tener al menos 4 caracteres.';
+  }
+  if (password.length > 128) {
+    return 'La contraseña no puede superar los 128 caracteres.';
+  }
+  return null;
+}
+
+export function normalizeRole(raw: unknown): UserRole | null {
+  if (raw === 'admin' || raw === 'usuario') return raw;
+  return null;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
 
   try {
-    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { exp?: number };
-    return typeof parsed.exp === 'number' && parsed.exp > nowMs;
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
 }
 
-export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!cookieHeader) return result;
-  for (const part of cookieHeader.split(';')) {
-    const eqIdx = part.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = part.slice(0, eqIdx).trim();
-    const val = part.slice(eqIdx + 1).trim();
-    if (!key) continue;
-    try {
-      result[key] = decodeURIComponent(val);
-    } catch {
-      result[key] = val;
-    }
-  }
-  return result;
+export function generateSessionToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
 }
 
-export function isRequestAuthenticated(req: Request): boolean {
-  if (!isAuthEnabled()) return true;
-
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
-    const bearer = authHeader.slice(7).trim();
-    if (verifyAccessToken(bearer)) return true;
-  }
-
-  const customHeader = req.headers['x-ambar-token'];
-  if (typeof customHeader === 'string' && verifyAccessToken(customHeader.trim())) {
-    return true;
-  }
-
-  const cookies = parseCookies(req.headers.cookie);
-  const sessionCookie = cookies[SESSION_COOKIE_NAME];
-  if (sessionCookie && verifySessionCookieValue(sessionCookie)) {
-    return true;
-  }
-
-  return false;
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
-export function setSessionCookie(req: Request, res: Response): void {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  res.cookie(SESSION_COOKIE_NAME, createSessionCookieValue(), {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: Boolean(isHttps),
-    path: '/',
-    maxAge: SESSION_TTL_MS,
-  });
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
-export function clearSessionCookie(res: Response): void {
-  res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+export function getEnvAdminConfig(): { username: string; password: string } | null {
+  const rawPass = typeof process.env.ADMIN_PASSWORD === 'string' ? process.env.ADMIN_PASSWORD.trim() : '';
+  if (!rawPass || rawPass === 'MY_ADMIN_PASSWORD') {
+    return null;
+  }
+  const rawUser = typeof process.env.ADMIN_USERNAME === 'string' ? process.env.ADMIN_USERNAME.trim().toLowerCase() : '';
+  const username = rawUser && USERNAME_REGEX.test(rawUser) ? rawUser : 'admin';
+  return { username, password: rawPass };
 }
 
-export function requireApiAuth(req: Request, res: Response, next: NextFunction): void {
-  if (!isAuthEnabled()) {
-    next();
-    return;
-  }
-
-  if (req.path === '/health' || req.path.startsWith('/auth/')) {
-    next();
-    return;
-  }
-
-  if (isRequestAuthenticated(req)) {
-    next();
-    return;
-  }
-
-  res.status(401).json({
-    error: 'Acceso protegido. Ingresa tu clave de acceso para continuar.',
-    authRequired: true,
-  });
+export function matchesEnvAdminCredentials(username: string, password: string): boolean {
+  const cfg = getEnvAdminConfig();
+  if (!cfg) return false;
+  return constantTimeStringEqual(username, cfg.username) && constantTimeStringEqual(password, cfg.password);
 }
-

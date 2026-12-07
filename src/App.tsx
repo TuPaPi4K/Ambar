@@ -1,81 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AjustesIAView } from './components/AjustesIAView.tsx';
 import { AppShell } from './components/AppShell.tsx';
-import { AuthGate } from './components/AuthGate.tsx';
 import { ExportarView } from './components/ExportarView.tsx';
 import { GrabarView } from './components/GrabarView.tsx';
 import { HistorialView } from './components/HistorialView.tsx';
+import { LoginView } from './components/LoginView.tsx';
+import { UsuariosView } from './components/UsuariosView.tsx';
 import {
   fetchAuthStatus,
   fetchEntries,
   fetchSettings,
   logoutSession,
   saveSettings,
-  setUnauthorizedListener,
+  setAuthToken,
+  setUnauthorizedHandler,
 } from './lib/api.ts';
 import { useStopwatch } from './hooks/useStopwatch.ts';
-import type { AISettings, InternshipStats, LogEntry, NavTab } from './types.ts';
+import type { AISettings, AuthUser, InternshipStats, LogEntry, NavTab } from './types.ts';
 
+const THEME_STORAGE_KEY = 'ambar:theme';
 const OFFLINE_CACHE_KEY = 'ambar:offline-cache:v1';
 const DRAFT_STORAGE_KEY = 'ambar:grabar-draft:v1';
 
-const DEFAULT_SETTINGS: AISettings = {
-  mode: 'tecnico',
-  saveRawTranscript: true,
-  detectTechnologies: true,
-  customPrompt:
-    'Redacta en español técnico claro, evita anglicismos innecesarios y resalta siempre el aprendizaje práctico del día.',
-  goalHours: 240,
-  trackHours: true,
-  studentName: '',
-  companyName: '',
-  theme: 'light',
-};
-
-const DEFAULT_STATS: InternshipStats = {
-  totalHours: 0,
-  totalDays: 0,
-  goalHours: 240,
-  percentage: 0,
-};
-
-function getInitialTab(): NavTab {
-  const hash = window.location.hash.replace('#', '') as NavTab;
-  if (['grabar', 'historial', 'exportar', 'ajustes-ia'].includes(hash)) {
-    return hash;
-  }
-  return 'grabar';
-}
-
-function readOfflineSnapshot(): {
-  entries: LogEntry[];
-  stats: InternshipStats;
-  settings: AISettings;
-} | null {
+function readStoredTheme(): 'dark' | 'light' {
   try {
-    const raw = window.localStorage.getItem(OFFLINE_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<{
-      entries: LogEntry[];
-      stats: InternshipStats;
-      settings: AISettings;
-    }>;
-    if (!Array.isArray(parsed.entries) || !parsed.stats || !parsed.settings) return null;
-    return {
-      entries: parsed.entries,
-      stats: parsed.stats,
-      settings: parsed.settings,
-    };
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
   } catch {
-    return null;
-  }
-}
-
-function writeOfflineSnapshot(entries: LogEntry[], stats: InternshipStats, settings: AISettings): void {
-  try {
-    window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify({ entries, stats, settings }));
-  } catch {
-    // Ignore storage quota errors
+    return 'light';
   }
 }
 
@@ -87,18 +38,48 @@ function clearOfflineSnapshot(): void {
   }
 }
 
+const DEFAULT_SETTINGS: AISettings = {
+  mode: 'tecnico',
+  saveRawTranscript: true,
+  detectTechnologies: true,
+  customPrompt:
+    'Redacta en español técnico claro, evita anglicismos innecesarios y resalta siempre el aprendizaje práctico del día.',
+  goalHours: 240,
+  trackHours: true,
+  studentName: '',
+  companyName: '',
+  theme: readStoredTheme(),
+};
+
+const DEFAULT_STATS: InternshipStats = {
+  totalHours: 0,
+  totalDays: 0,
+  goalHours: 240,
+  percentage: 0,
+};
+
+function getInitialTab(): NavTab {
+  const hash = window.location.hash.replace('#', '') as NavTab;
+  if (['grabar', 'historial', 'exportar', 'ajustes-ia', 'usuarios'].includes(hash)) {
+    return hash;
+  }
+  return 'grabar';
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>(getInitialTab);
-  const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
-  const [authEnabled, setAuthEnabled] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
 
+  const [activeTab, setActiveTab] = useState<NavTab>(getInitialTab);
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [stats, setStats] = useState<InternshipStats>(DEFAULT_STATS);
   const [settings, setSettings] = useState<AISettings>(DEFAULT_SETTINGS);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(false);
   const [resetSignal, setResetSignal] = useState(0);
   const stopwatch = useStopwatch();
+  const { reset: resetStopwatch } = stopwatch;
 
   const applyThemeClass = useCallback((theme: 'dark' | 'light') => {
     const root = document.documentElement;
@@ -111,30 +92,16 @@ export default function App() {
     if (metaTheme) {
       metaTheme.setAttribute('content', theme === 'dark' ? '#1B110C' : '#FFF8F6');
     }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
   }, []);
 
-  const loadWorkspaceData = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const [entriesRes, settingsRes] = await Promise.all([fetchEntries(), fetchSettings()]);
-      setEntries(entriesRes.entries);
-      setStats(entriesRes.stats);
-      setSettings(settingsRes.settings);
-      applyThemeClass(settingsRes.settings.theme);
-      writeOfflineSnapshot(entriesRes.entries, entriesRes.stats, settingsRes.settings);
-    } catch (err) {
-      console.error('Error initializing Ambar:', err);
-      const cached = readOfflineSnapshot();
-      if (cached) {
-        setEntries(cached.entries);
-        setStats(cached.stats);
-        setSettings(cached.settings);
-        applyThemeClass(cached.settings.theme);
-      }
-    } finally {
-      setIsLoading(false);
-    }
-  }, [applyThemeClass]);
+  useEffect(() => {
+    applyThemeClass(settings.theme);
+  }, [applyThemeClass, settings.theme]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -146,7 +113,6 @@ export default function App() {
     window.addEventListener('hashchange', onHashChange);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-
     return () => {
       window.removeEventListener('hashchange', onHashChange);
       window.removeEventListener('online', onOnline);
@@ -154,56 +120,91 @@ export default function App() {
     };
   }, []);
 
+  const clearClientSessionState = useCallback(() => {
+    setAuthToken('');
+    setCurrentUser(null);
+    setEntries([]);
+    setStats(DEFAULT_STATS);
+    setActiveTab('grabar');
+    if (window.location.hash && window.location.hash !== '#grabar') {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    resetStopwatch();
+    clearOfflineSnapshot();
+    try {
+      window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [resetStopwatch]);
+
   useEffect(() => {
-    setUnauthorizedListener(() => {
-      clearOfflineSnapshot();
-      setAuthEnabled(true);
-      setAuthState('locked');
+    setUnauthorizedHandler(() => {
+      clearClientSessionState();
     });
-    return () => setUnauthorizedListener(null);
+    return () => setUnauthorizedHandler(null);
+  }, [clearClientSessionState]);
+
+  const refreshAuthStatus = useCallback(() => {
+    setIsCheckingAuth(true);
+    fetchAuthStatus()
+      .then((res) => {
+        setNeedsSetup(res.needsSetup);
+      })
+      .catch(() => {
+        setNeedsSetup(false);
+      })
+      .finally(() => {
+        setIsCheckingAuth(false);
+      });
   }, []);
 
   useEffect(() => {
-    let active = true;
-    fetchAuthStatus()
-      .then((status) => {
-        if (!active) return;
-        setAuthEnabled(status.authRequired);
-        if (status.authRequired && !status.authenticated) {
-          clearOfflineSnapshot();
-          setAuthState('locked');
-          setIsLoading(false);
-          return;
-        }
-        setAuthState('unlocked');
-        void loadWorkspaceData();
-      })
-      .catch(() => {
-        if (!active) return;
-        // Fallback offline when backend is unreachable
-        const cached = readOfflineSnapshot();
-        if (cached) {
-          setEntries(cached.entries);
-          setStats(cached.stats);
-          setSettings(cached.settings);
-          applyThemeClass(cached.settings.theme);
-        }
-        setAuthState('unlocked');
-        setIsLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [applyThemeClass, loadWorkspaceData]);
+    refreshAuthStatus();
+  }, [refreshAuthStatus]);
 
   useEffect(() => {
-    if (authState === 'unlocked' && !isLoading) {
-      writeOfflineSnapshot(entries, stats, settings);
+    if (!currentUser) return;
+    if (currentUser.role !== 'admin' && activeTab === 'usuarios') {
+      setActiveTab('grabar');
+      window.location.hash = 'grabar';
     }
-  }, [authState, isLoading, entries, stats, settings]);
+  }, [activeTab, currentUser]);
+
+  const loadUserWorkspace = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const [entriesRes, settingsRes] = await Promise.all([fetchEntries(), fetchSettings()]);
+      setEntries(entriesRes.entries);
+      setStats(entriesRes.stats);
+      setSettings(settingsRes.settings);
+      applyThemeClass(settingsRes.settings.theme);
+    } catch (err) {
+      console.error('Error initializing Ambar:', err);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [applyThemeClass]);
+
+  const handleAuthenticated = (token: string, user: AuthUser) => {
+    setAuthToken(token);
+    setCurrentUser(user);
+    setNeedsSetup(false);
+    if (user.role !== 'admin' && activeTab === 'usuarios') {
+      setActiveTab('grabar');
+      window.location.hash = 'grabar';
+    }
+    void loadUserWorkspace();
+  };
+
+  const handleLogout = async () => {
+    await logoutSession();
+    clearClientSessionState();
+    refreshAuthStatus();
+  };
 
   const handleSelectTab = (tab: NavTab) => {
+    if (tab === 'usuarios' && currentUser?.role !== 'admin') return;
     setActiveTab(tab);
     window.location.hash = tab;
   };
@@ -212,6 +213,7 @@ export default function App() {
     const nextTheme = settings.theme === 'dark' ? 'light' : 'dark';
     setSettings((prev) => ({ ...prev, theme: nextTheme }));
     applyThemeClass(nextTheme);
+    if (!currentUser) return;
     try {
       const res = await saveSettings({ theme: nextTheme });
       setSettings(res.settings);
@@ -232,44 +234,22 @@ export default function App() {
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await logoutSession();
-    } catch {
-      // Ignore network error on logout
-    }
-    clearOfflineSnapshot();
-    setEntries([]);
-    setStats(DEFAULT_STATS);
-    setAuthState('locked');
-  };
-
-  if (authState === 'checking') {
+  if (!currentUser) {
     return (
-      <div className="min-h-screen bg-surface text-on-surface flex items-center justify-center p-gutter-lg">
-        <div className="flex items-center gap-gutter-sm text-on-surface-variant font-body text-body-md">
-          <span className="material-symbols-outlined text-[20px] text-primary animate-spin" aria-hidden="true">
-            progress_activity
-          </span>
-          <span>Cargando Ambar...</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (authState === 'locked') {
-    return (
-      <AuthGate
-        onAuthenticated={() => {
-          setAuthState('unlocked');
-          void loadWorkspaceData();
-        }}
+      <LoginView
+        needsSetup={needsSetup}
+        isCheckingStatus={isCheckingAuth}
+        theme={settings.theme}
+        onToggleTheme={handleToggleTheme}
+        onAuthenticated={handleAuthenticated}
       />
     );
   }
 
   return (
     <AppShell
+      currentUser={currentUser}
+      onLogout={handleLogout}
       activeTab={activeTab}
       onSelectTab={handleSelectTab}
       stats={stats}
@@ -284,8 +264,6 @@ export default function App() {
       theme={settings.theme}
       onToggleTheme={handleToggleTheme}
       isOffline={isOffline}
-      authEnabled={authEnabled}
-      onLogout={handleLogout}
     >
       <div className={activeTab === 'grabar' ? 'flex flex-col gap-gutter-lg' : 'hidden'}>
         <GrabarView
@@ -343,6 +321,8 @@ export default function App() {
           }}
         />
       )}
+
+      {activeTab === 'usuarios' && currentUser.role === 'admin' && <UsuariosView currentUser={currentUser} />}
     </AppShell>
   );
 }
