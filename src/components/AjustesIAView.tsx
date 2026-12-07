@@ -25,7 +25,7 @@ const MODE_OPTIONS: Array<{
     descMobile: 'Limpia muletillas y redacta con vocabulario profesional.',
     badge: 'Técnico',
     previewText:
-      'Implementación del middleware Multer en memoria para recepción de notas de voz e integración con Gemini 2.5 Flash mediante esquema JSON estructurado (6.0 h).',
+      'Implementación del middleware Multer en memoria para recepción de notas de voz e integración con Gemini mediante esquema JSON estructurado (6.0 h).',
   },
   {
     id: 'literal',
@@ -45,7 +45,7 @@ const MODE_OPTIONS: Array<{
     descMobile: 'Viñetas breves orientadas a entregables diarios.',
     badge: 'Ejecutivo',
     previewText:
-      '• Recepción de audio en memoria (Multer).\n• Respuesta JSON validada con Gemini 2.5 Flash (6.0 h).',
+      '• Recepción de audio en memoria (Multer).\n• Respuesta JSON validada con Gemini (6.0 h).',
   },
 ];
 

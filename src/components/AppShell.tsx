@@ -16,6 +16,9 @@ interface AppShellProps {
   onResetStopwatch: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  isOffline?: boolean;
+  authEnabled?: boolean;
+  onLogout?: () => void;
   children: React.ReactNode;
 }
 
@@ -45,6 +48,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   onResetStopwatch,
   theme,
   onToggleTheme,
+  isOffline = false,
+  authEnabled = false,
+  onLogout,
   children,
 }) => {
   const liveTotalHours = stats.totalHours + (trackHours ? stopwatchHoursExact : 0);
@@ -70,17 +76,33 @@ export const AppShell: React.FC<AppShellProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onToggleTheme}
-              aria-label={theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
-              title={theme === 'dark' ? 'Tema claro' : 'Tema oscuro'}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change ease-state-change shrink-0"
-            >
-              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                {theme === 'dark' ? 'light_mode' : 'dark_mode'}
-              </span>
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {authEnabled && onLogout && (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  aria-label="Bloquear sesión"
+                  title="Bloquear sesión"
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change ease-state-change shrink-0"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    lock
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-label={theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
+                title={theme === 'dark' ? 'Tema claro' : 'Tema oscuro'}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change ease-state-change shrink-0"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  {theme === 'dark' ? 'light_mode' : 'dark_mode'}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* Primary Navigation */}
@@ -285,6 +307,19 @@ export const AppShell: React.FC<AppShellProps> = ({
               </span>
             )}
           </button>
+          {authEnabled && onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              aria-label="Bloquear sesión"
+              title="Bloquear sesión"
+              className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container"
+            >
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                lock
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleTheme}
@@ -300,7 +335,22 @@ export const AppShell: React.FC<AppShellProps> = ({
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 px-gutter-md pt-gutter-lg pb-[88px] lg:p-gutter-xl lg:pb-gutter-xl flex justify-center print:p-0 print:block">
-        <div className="w-full max-w-[1040px] flex flex-col gap-gutter-lg print:max-w-none">{children}</div>
+        <div className="w-full max-w-[1040px] flex flex-col gap-gutter-lg print:max-w-none">
+          {isOffline && (
+            <div
+              role="status"
+              className="no-print px-gutter-md py-gutter-xs rounded-lg bg-surface-container-low border border-outline-variant flex items-center gap-gutter-xs text-body-sm text-on-surface-variant"
+            >
+              <span className="material-symbols-outlined text-[18px] text-primary shrink-0" aria-hidden="true">
+                cloud_off
+              </span>
+              <span>
+                Modo sin conexión: puedes consultar los registros en caché y editar tu borrador, pero guardar o usar IA requiere conexión con el servidor.
+              </span>
+            </div>
+          )}
+          {children}
+        </div>
       </main>
 
       {/* Mobile Bottom Navigation */}

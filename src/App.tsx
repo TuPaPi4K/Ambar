@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AjustesIAView } from './components/AjustesIAView.tsx';
 import { AppShell } from './components/AppShell.tsx';
+import { AuthGate } from './components/AuthGate.tsx';
 import { ExportarView } from './components/ExportarView.tsx';
 import { GrabarView } from './components/GrabarView.tsx';
 import { HistorialView } from './components/HistorialView.tsx';
-import { fetchEntries, fetchSettings, saveSettings } from './lib/api.ts';
+import {
+  fetchAuthStatus,
+  fetchEntries,
+  fetchSettings,
+  logoutSession,
+  saveSettings,
+  setUnauthorizedListener,
+} from './lib/api.ts';
 import { useStopwatch } from './hooks/useStopwatch.ts';
 import type { AISettings, InternshipStats, LogEntry, NavTab } from './types.ts';
+
+const OFFLINE_CACHE_KEY = 'ambar:offline-cache:v1';
+const DRAFT_STORAGE_KEY = 'ambar:grabar-draft:v1';
 
 const DEFAULT_SETTINGS: AISettings = {
   mode: 'tecnico',
@@ -36,8 +47,52 @@ function getInitialTab(): NavTab {
   return 'grabar';
 }
 
+function readOfflineSnapshot(): {
+  entries: LogEntry[];
+  stats: InternshipStats;
+  settings: AISettings;
+} | null {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<{
+      entries: LogEntry[];
+      stats: InternshipStats;
+      settings: AISettings;
+    }>;
+    if (!Array.isArray(parsed.entries) || !parsed.stats || !parsed.settings) return null;
+    return {
+      entries: parsed.entries,
+      stats: parsed.stats,
+      settings: parsed.settings,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeOfflineSnapshot(entries: LogEntry[], stats: InternshipStats, settings: AISettings): void {
+  try {
+    window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify({ entries, stats, settings }));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearOfflineSnapshot(): void {
+  try {
+    window.localStorage.removeItem(OFFLINE_CACHE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>(getInitialTab);
+  const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
+
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [stats, setStats] = useState<InternshipStats>(DEFAULT_STATS);
   const [settings, setSettings] = useState<AISettings>(DEFAULT_SETTINGS);
@@ -58,35 +113,95 @@ export default function App() {
     }
   }, []);
 
+  const loadWorkspaceData = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const [entriesRes, settingsRes] = await Promise.all([fetchEntries(), fetchSettings()]);
+      setEntries(entriesRes.entries);
+      setStats(entriesRes.stats);
+      setSettings(settingsRes.settings);
+      applyThemeClass(settingsRes.settings.theme);
+      writeOfflineSnapshot(entriesRes.entries, entriesRes.stats, settingsRes.settings);
+    } catch (err) {
+      console.error('Error initializing Ambar:', err);
+      const cached = readOfflineSnapshot();
+      if (cached) {
+        setEntries(cached.entries);
+        setStats(cached.stats);
+        setSettings(cached.settings);
+        applyThemeClass(cached.settings.theme);
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  }, [applyThemeClass]);
+
   useEffect(() => {
     const onHashChange = () => {
       setActiveTab(getInitialTab());
     };
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+
     window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedListener(() => {
+      clearOfflineSnapshot();
+      setAuthEnabled(true);
+      setAuthState('locked');
+    });
+    return () => setUnauthorizedListener(null);
   }, []);
 
   useEffect(() => {
     let active = true;
-    Promise.all([fetchEntries(), fetchSettings()])
-      .then(([entriesRes, settingsRes]) => {
+    fetchAuthStatus()
+      .then((status) => {
         if (!active) return;
-        setEntries(entriesRes.entries);
-        setStats(entriesRes.stats);
-        setSettings(settingsRes.settings);
-        applyThemeClass(settingsRes.settings.theme);
+        setAuthEnabled(status.authRequired);
+        if (status.authRequired && !status.authenticated) {
+          clearOfflineSnapshot();
+          setAuthState('locked');
+          setIsLoading(false);
+          return;
+        }
+        setAuthState('unlocked');
+        void loadWorkspaceData();
       })
-      .catch((err) => {
-        console.error('Error initializing Ambar:', err);
-      })
-      .finally(() => {
-        if (active) setIsLoading(false);
+      .catch(() => {
+        if (!active) return;
+        // Fallback offline when backend is unreachable
+        const cached = readOfflineSnapshot();
+        if (cached) {
+          setEntries(cached.entries);
+          setStats(cached.stats);
+          setSettings(cached.settings);
+          applyThemeClass(cached.settings.theme);
+        }
+        setAuthState('unlocked');
+        setIsLoading(false);
       });
 
     return () => {
       active = false;
     };
-  }, [applyThemeClass]);
+  }, [applyThemeClass, loadWorkspaceData]);
+
+  useEffect(() => {
+    if (authState === 'unlocked' && !isLoading) {
+      writeOfflineSnapshot(entries, stats, settings);
+    }
+  }, [authState, isLoading, entries, stats, settings]);
 
   const handleSelectTab = (tab: NavTab) => {
     setActiveTab(tab);
@@ -117,6 +232,42 @@ export default function App() {
     }
   };
 
+  const handleLogout = async () => {
+    try {
+      await logoutSession();
+    } catch {
+      // Ignore network error on logout
+    }
+    clearOfflineSnapshot();
+    setEntries([]);
+    setStats(DEFAULT_STATS);
+    setAuthState('locked');
+  };
+
+  if (authState === 'checking') {
+    return (
+      <div className="min-h-screen bg-surface text-on-surface flex items-center justify-center p-gutter-lg">
+        <div className="flex items-center gap-gutter-sm text-on-surface-variant font-body text-body-md">
+          <span className="material-symbols-outlined text-[20px] text-primary animate-spin" aria-hidden="true">
+            progress_activity
+          </span>
+          <span>Cargando Ambar...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === 'locked') {
+    return (
+      <AuthGate
+        onAuthenticated={() => {
+          setAuthState('unlocked');
+          void loadWorkspaceData();
+        }}
+      />
+    );
+  }
+
   return (
     <AppShell
       activeTab={activeTab}
@@ -132,6 +283,9 @@ export default function App() {
       onResetStopwatch={stopwatch.reset}
       theme={settings.theme}
       onToggleTheme={handleToggleTheme}
+      isOffline={isOffline}
+      authEnabled={authEnabled}
+      onLogout={handleLogout}
     >
       <div className={activeTab === 'grabar' ? 'flex flex-col gap-gutter-lg' : 'hidden'}>
         <GrabarView
@@ -180,7 +334,8 @@ export default function App() {
             setStats(nextStats);
             stopwatch.reset();
             try {
-              window.sessionStorage.removeItem('ambar:grabar-draft:v1');
+              window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+              window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
             } catch {
               // Ignore storage errors
             }

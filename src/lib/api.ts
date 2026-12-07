@@ -1,12 +1,58 @@
 import type { AISettings, DraftEntry, InternshipStats, LogEntry } from '../types.ts';
 
+export class UnauthorizedError extends Error {
+  constructor(message = 'Acceso protegido. Ingresa tu clave de acceso.') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+let unauthorizedListener: (() => void) | null = null;
+
+export function setUnauthorizedListener(listener: (() => void) | null): void {
+  unauthorizedListener = listener;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    unauthorizedListener?.();
+    const msg = typeof data?.error === 'string' ? data.error : 'Clave de acceso requerida o incorrecta.';
+    throw new UnauthorizedError(msg);
+  }
   if (!res.ok) {
     const msg = typeof data?.error === 'string' ? data.error : `Error HTTP ${res.status}`;
     throw new Error(msg);
   }
   return data as T;
+}
+
+export async function fetchAuthStatus(): Promise<{ authRequired: boolean; authenticated: boolean }> {
+  const res = await fetch('/api/auth/status');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof data?.error === 'string' ? data.error : `Error HTTP ${res.status}`);
+  }
+  return data as { authRequired: boolean; authenticated: boolean };
+}
+
+export async function loginWithToken(
+  token: string
+): Promise<{ ok: boolean; authRequired: boolean; authenticated: boolean }> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof data?.error === 'string' ? data.error : 'Clave de acceso incorrecta.');
+  }
+  return data as { ok: boolean; authRequired: boolean; authenticated: boolean };
+}
+
+export async function logoutSession(): Promise<void> {
+  await fetch('/api/auth/logout', { method: 'POST' });
 }
 
 export async function fetchEntries(): Promise<{ entries: LogEntry[]; stats: InternshipStats }> {
@@ -131,4 +177,3 @@ export async function generateExecutiveSummary(params: {
   });
   return handleJson(res);
 }
-

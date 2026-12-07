@@ -1,18 +1,38 @@
 {
-  "name": "Ambar",
-  "short_name": "Ambar",
+  "id": "/",
+  "name": "Ámbar — Bitácora de Pasantías",
+  "short_name": "Ámbar",
   "description": "Registro diario de pasantías por notas de voz con redacción técnica asistida por Gemini.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#FFF8F6",
   "theme_color": "#FFF8F6",
   "lang": "es",
   "icons": [
     {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

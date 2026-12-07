@@ -3,14 +3,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AISettings, InternshipStats, LogEntry, WritingMode } from '../src/types.ts';
 
-const dataDir = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+function resolveDbPath(): string {
+  const custom = process.env.AMBAR_DB_PATH?.trim();
+  if (custom) {
+    if (custom === ':memory:') return custom;
+    const resolved = path.resolve(custom);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    return resolved;
+  }
+  const dataDir = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  return path.join(dataDir, 'ambar.db');
 }
 
-const dbPath = path.join(dataDir, 'ambar.db');
+const dbPath = resolveDbPath();
 const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
+if (dbPath !== ':memory:') {
+  db.pragma('journal_mode = WAL');
+}
 db.pragma('foreign_keys = ON');
 
 db.exec(`
@@ -290,4 +302,8 @@ export function deleteEntry(id: number): boolean {
 
 export function clearAllEntries(): void {
   db.exec('DELETE FROM entries;');
+}
+
+export function closeDatabase(): void {
+  db.close();
 }

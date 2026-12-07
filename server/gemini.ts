@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, type Interactions } from '@google/genai';
 import type { AISettings, DraftEntry, WritingMode } from '../src/types.ts';
 
 type GeminiApiVersion = 'v1beta' | 'v1';
@@ -6,6 +6,30 @@ type GeminiApiVersion = 'v1beta' | 'v1';
 interface ModelAttempt {
   model: string;
   apiVersion: GeminiApiVersion;
+}
+
+const DEFAULT_MAIN_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+
+export function getConfiguredGeminiModels(): { mainModel: string; transcribeModel: string } {
+  const mainModel = process.env.GEMINI_MODEL?.trim() || DEFAULT_MAIN_MODEL;
+  const transcribeModel = process.env.GEMINI_TRANSCRIBE_MODEL?.trim() || DEFAULT_TRANSCRIBE_MODEL;
+  return { mainModel, transcribeModel };
+}
+
+function getMainModelAttempts(): ModelAttempt[] {
+  const { mainModel } = getConfiguredGeminiModels();
+  const attempts: ModelAttempt[] = [
+    { model: mainModel, apiVersion: 'v1' },
+    { model: mainModel, apiVersion: 'v1beta' },
+  ];
+  if (mainModel !== DEFAULT_MAIN_MODEL) {
+    attempts.push(
+      { model: DEFAULT_MAIN_MODEL, apiVersion: 'v1' },
+      { model: DEFAULT_MAIN_MODEL, apiVersion: 'v1beta' }
+    );
+  }
+  return attempts;
 }
 
 function resolveApiKey(): string {
@@ -20,13 +44,13 @@ function resolveApiKey(): string {
 
   if (!apiKey) {
     throw new Error(
-      'Falta la clave GEMINI_API_KEY en el servidor. Configúrala en Settings > Secrets (y vuelve a publicar) para usar las funciones de IA.'
+      'Falta la clave GEMINI_API_KEY en el servidor. Configúrala en .env o Settings > Secrets para usar las funciones de IA.'
     );
   }
   return apiKey;
 }
 
-function getAiClient(apiVersion: GeminiApiVersion = 'v1beta'): GoogleGenAI {
+function getAiClient(apiVersion: GeminiApiVersion = 'v1'): GoogleGenAI {
   const apiKey = resolveApiKey();
   return new GoogleGenAI({
     apiKey,
@@ -39,7 +63,7 @@ function getAiClient(apiVersion: GeminiApiVersion = 'v1beta'): GoogleGenAI {
   });
 }
 
-function isModelOrVersionNotFoundError(err: unknown): boolean {
+function isModelOrVersionFallbackError(err: unknown): boolean {
   const maybeErr = err as { status?: number; message?: string } | null;
   if (maybeErr?.status === 404) return true;
   const msg = maybeErr?.message ?? (err instanceof Error ? err.message : String(err));
@@ -47,29 +71,32 @@ function isModelOrVersionNotFoundError(err: unknown): boolean {
     msg.includes('NOT_FOUND') ||
     msg.includes('"code":404') ||
     msg.includes('is not found for API version') ||
-    msg.includes('not supported for generateContent')
+    msg.includes('not supported')
   );
 }
 
-async function generateContentWithFallback(
+async function createInteractionWithFallback(
   attempts: ModelAttempt[],
-  request: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
+  buildRequest: (
+    attempt: ModelAttempt
+  ) => Omit<Interactions.InteractionCreateParams.CreateModelInteractionParamsNonStreaming, 'model'>
 ) {
   let lastError: unknown;
   for (let i = 0; i < attempts.length; i++) {
     const attempt = attempts[i];
     try {
       const ai = getAiClient(attempt.apiVersion);
-      return await ai.models.generateContent({
-        ...request,
+      return await ai.interactions.create({
+        ...buildRequest(attempt),
         model: attempt.model,
+        store: false,
       });
     } catch (err) {
       lastError = err;
       const hasNext = i < attempts.length - 1;
-      if (hasNext && isModelOrVersionNotFoundError(err)) {
+      if (hasNext && isModelOrVersionFallbackError(err)) {
         console.warn(
-          `Gemini model ${attempt.model} (${attempt.apiVersion}) returned 404/NOT_FOUND, trying fallback...`
+          `Gemini model ${attempt.model} (${attempt.apiVersion}) unavailable, trying fallback...`
         );
         continue;
       }
@@ -116,14 +143,14 @@ export function formatGeminiError(
   ) {
     return {
       status: parsedCode === 403 ? 403 : 400,
-      message: `La clave de Gemini no tiene permisos o es inválida. Verifica tu clave en Settings > Secrets. (${parsedMessage})`,
+      message: `La clave de Gemini no tiene permisos o es inválida. Verifica tu clave en .env o Settings > Secrets. (${parsedMessage})`,
     };
   }
 
   if (parsedCode === 429 || parsedStatus === 'RESOURCE_EXHAUSTED') {
     return {
       status: 429,
-      message: `Se alcanzó el límite de cuota de Gemini (429). Revisa tu plan o clave en Settings > Secrets. (${parsedMessage})`,
+      message: `Se alcanzó el límite de cuota de Gemini (429). Revisa tu plan o clave. (${parsedMessage})`,
     };
   }
 
@@ -160,7 +187,7 @@ function getModeInstructions(mode: WritingMode): string {
   }
 }
 
-function normalizeMimeType(rawMime: string): string {
+export function normalizeMimeType(rawMime: string): string {
   const base = rawMime.split(';')[0]?.trim().toLowerCase() || 'audio/webm';
   if (base === 'audio/x-m4a') return 'audio/mp4';
   if (base === 'audio/wave' || base === 'audio/x-wav') return 'audio/wav';
@@ -168,38 +195,61 @@ function normalizeMimeType(rawMime: string): string {
   return base;
 }
 
-export async function transcribeAudioBuffer(audioBuffer: Buffer, rawMimeType: string): Promise<string> {
+const TRANSCRIPTION_PROMPT =
+  'Transcribe literalmente en español únicamente las palabras habladas que se escuchen con claridad en este audio. ' +
+  'Conserva términos técnicos en inglés si el hablante los pronuncia. ' +
+  'NO inventes, supongas ni completes frases que no se escuchen en la grabación. ' +
+  'Si el audio es solo silencio, ruido de fondo o voz inaudible, responde exactamente con: [SIN_VOZ]';
+
+export async function transcribeAudioBuffer(
+  audioBuffer: Buffer,
+  rawMimeType: string,
+  mode: WritingMode = 'tecnico'
+): Promise<string> {
   const mimeType = normalizeMimeType(rawMimeType);
   const base64Audio = audioBuffer.toString('base64');
+  const { transcribeModel } = getConfiguredGeminiModels();
 
-  const response = await generateContentWithFallback(
-    [
-      { model: 'gemini-3.5-transcribe', apiVersion: 'v1beta' },
-      { model: 'gemini-4-hydrogen', apiVersion: 'v1beta' },
-      { model: 'gemini-4-hydrogen', apiVersion: 'v1' },
-    ],
-    {
-      contents: {
-        parts: [
+  const attempts: ModelAttempt[] = [
+    { model: transcribeModel, apiVersion: 'v1beta' },
+    ...getMainModelAttempts(),
+  ];
+
+  const interaction = await createInteractionWithFallback(attempts, (attempt) => {
+    const isDedicatedTranscribe = attempt.model.includes('transcribe');
+    if (isDedicatedTranscribe) {
+      return {
+        input: [
           {
-            inlineData: {
-              mimeType,
-              data: base64Audio,
-            },
-          },
-          {
-            text:
-              'Transcribe literalmente en español únicamente las palabras habladas que se escuchen con claridad en este audio. ' +
-              'Conserva términos técnicos en inglés si el hablante los pronuncia. ' +
-              'NO inventes, supongas ni completes frases que no se escuchen en la grabación. ' +
-              'Si el audio es solo silencio, ruido de fondo o voz inaudible, responde exactamente con: [SIN_VOZ]',
+            type: 'audio',
+            mime_type: mimeType,
+            data: base64Audio,
           },
         ],
-      },
+        generation_config: {
+          transcription_config: {
+            mode: mode === 'literal' ? 'verbatim' : 'smart',
+          },
+        },
+      };
     }
-  );
 
-  const transcript = (response.text ?? '').trim();
+    return {
+      input: [
+        {
+          type: 'audio',
+          mime_type: mimeType,
+          data: base64Audio,
+        },
+        {
+          type: 'text',
+          text: TRANSCRIPTION_PROMPT,
+        },
+      ],
+    };
+  });
+
+  const transcript = (interaction.output_text ?? '').trim();
   const normalized = transcript.replace(/[\[\].¡!¿?\s]/g, '').toUpperCase();
   if (!transcript || normalized === 'SIN_VOZ' || normalized === 'SINAUDIO' || normalized === 'SILENCIO') {
     throw new Error(
@@ -208,6 +258,35 @@ export async function transcribeAudioBuffer(audioBuffer: Buffer, rawMimeType: st
   }
   return transcript;
 }
+
+const DRAFT_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: {
+      type: 'string',
+      description: 'Título técnico conciso de la jornada (máximo 10 palabras).',
+    },
+    hours: {
+      type: 'number',
+      description: 'Cantidad de horas trabajadas en la jornada (ej. 6.5).',
+    },
+    activities: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Lista de 2 a 5 actividades realizadas durante el día.',
+    },
+    technologies: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Tecnologías, frameworks o herramientas usadas en la jornada.',
+    },
+    keyLearning: {
+      type: 'string',
+      description: 'Aprendizaje clave o lección técnica obtenida hoy en 1 o 2 oraciones.',
+    },
+  },
+  required: ['title', 'hours', 'activities', 'technologies', 'keyLearning'],
+};
 
 export async function structureTranscript(
   transcript: string,
@@ -227,49 +306,17 @@ export async function structureTranscript(
     'Si el usuario menciona cuántas horas trabajó, usa ese número decimal exacto en "hours" (por ejemplo 6.5). Si no menciona horas, devuelve 0 sin inventar una jornada.',
   ].filter(Boolean);
 
-  const response = await generateContentWithFallback(
-    [
-      { model: 'gemini-4-hydrogen', apiVersion: 'v1beta' },
-      { model: 'gemini-4-hydrogen', apiVersion: 'v1' },
-    ],
-    {
-      contents: `Relato de la jornada:\n"""\n${transcript}\n"""`,
-      config: {
-        systemInstruction: systemParts.join('\n\n'),
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: {
-              type: Type.STRING,
-              description: 'Título técnico conciso de la jornada (máximo 10 palabras).',
-            },
-            hours: {
-              type: Type.NUMBER,
-              description: 'Cantidad de horas trabajadas en la jornada (ej. 6.5).',
-            },
-            activities: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Lista de 2 a 5 actividades realizadas durante el día.',
-            },
-            technologies: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Tecnologías, frameworks o herramientas usadas en la jornada.',
-            },
-            keyLearning: {
-              type: Type.STRING,
-              description: 'Aprendizaje clave o lección técnica obtenida hoy en 1 o 2 oraciones.',
-            },
-          },
-          required: ['title', 'hours', 'activities', 'technologies', 'keyLearning'],
-        },
-      },
-    }
-  );
+  const interaction = await createInteractionWithFallback(getMainModelAttempts(), () => ({
+    input: `Relato de la jornada:\n"""\n${transcript}\n"""`,
+    system_instruction: systemParts.join('\n\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: DRAFT_RESPONSE_SCHEMA,
+    },
+  }));
 
-  const jsonStr = (response.text ?? '{}').trim();
+  const jsonStr = (interaction.output_text ?? '{}').trim();
   const parsed = JSON.parse(jsonStr) as {
     title?: string;
     hours?: number;
@@ -329,28 +376,19 @@ export async function generateExecutiveSummary(params: {
     .filter(Boolean)
     .join(' | ');
 
-  const response = await generateContentWithFallback(
-    [
-      { model: 'gemini-4-hydrogen', apiVersion: 'v1beta' },
-      { model: 'gemini-4-hydrogen', apiVersion: 'v1' },
-    ],
-    {
-      contents: `${contextLines ? `${contextLines}\n\n` : ''}Registros de la bitácora:\n\n${digest}`,
-      config: {
-        systemInstruction:
-          'Eres el redactor de informes de pasantías de Ambar. Redacta un Resumen Ejecutivo claro y profesional en español ' +
-          'para el tutor académico o supervisor, basado EXCLUSIVAMENTE en los registros proporcionados (sin inventar datos ni métricas). ' +
-          'Usa exactamente este formato limpio en texto/Markdown sencillo:\n' +
-          '1. Un párrafo breve (3-4 líneas) sintetizando el avance global y foco técnico del período.\n' +
-          '2. Una lista de 3 viñetas con "- " destacando los logros técnicos y aprendizajes clave consolidados.',
-      },
-    }
-  );
+  const interaction = await createInteractionWithFallback(getMainModelAttempts(), () => ({
+    input: `${contextLines ? `${contextLines}\n\n` : ''}Registros de la bitácora:\n\n${digest}`,
+    system_instruction:
+      'Eres el redactor de informes de pasantías de Ambar. Redacta un Resumen Ejecutivo claro y profesional en español ' +
+      'para el tutor académico o supervisor, basado EXCLUSIVAMENTE en los registros proporcionados (sin inventar datos ni métricas). ' +
+      'Usa exactamente este formato limpio en texto/Markdown sencillo:\n' +
+      '1. Un párrafo breve (3-4 líneas) sintetizando el avance global y foco técnico del período.\n' +
+      '2. Una lista de 3 viñetas con "- " destacando los logros técnicos y aprendizajes clave consolidados.',
+  }));
 
-  const summary = (response.text ?? '').trim();
+  const summary = (interaction.output_text ?? '').trim();
   if (!summary) {
     throw new Error('Gemini no devolvió contenido para el resumen ejecutivo.');
   }
   return summary;
 }
-
