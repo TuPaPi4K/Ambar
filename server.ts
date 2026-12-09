@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
+import os from 'node:os';
 import path from 'node:path';
 import {
   normalizeRole,
@@ -11,12 +12,15 @@ import {
 import {
   authenticateUser,
   clearAllEntries,
+  closeDatabase,
   createEntry,
   createSession,
   createUserAccount,
   deleteEntry,
   deleteUserAccount,
+  ensureDbReady,
   getAuthStatus,
+  getDatabaseMode,
   getSettings,
   getStats,
   getUserBySessionToken,
@@ -50,20 +54,25 @@ function extractBearerToken(req: express.Request): string {
   return match ? match[1].trim() : '';
 }
 
-function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
-  const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Debes iniciar sesión para continuar.' });
-    return;
+async function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  try {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Debes iniciar sesión para continuar.' });
+      return;
+    }
+    const user = await getUserBySessionToken(token);
+    if (!user) {
+      res.status(401).json({ error: 'Tu sesión expiró o no es válida. Inicia sesión nuevamente.' });
+      return;
+    }
+    req.authUser = user;
+    req.authToken = token;
+    next();
+  } catch (err) {
+    console.error('Error validating session:', err);
+    res.status(500).json({ error: 'No se pudo verificar la sesión en la base de datos.' });
   }
-  const user = getUserBySessionToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Tu sesión expiró o no es válida. Inicia sesión nuevamente.' });
-    return;
-  }
-  req.authUser = user;
-  req.authToken = token;
-  next();
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
@@ -87,7 +96,7 @@ function parseEntryIds(raw: unknown): number[] | undefined {
   return undefined;
 }
 
-function handleMarkdownExport(
+async function handleMarkdownExport(
   userId: number,
   params: {
     fromDate?: string;
@@ -101,8 +110,8 @@ function handleMarkdownExport(
   },
   res: express.Response
 ) {
-  const settings = getSettings(userId);
-  const filtered = filterEntriesForExport(listEntries(userId), {
+  const [settings, allEntries] = await Promise.all([getSettings(userId), listEntries(userId)]);
+  const filtered = filterEntriesForExport(allEntries, {
     fromDate: params.fromDate,
     toDate: params.toDate,
     tech: params.tech,
@@ -137,6 +146,7 @@ function handleMarkdownExport(
 
 export function createApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
   const upload = multer({
@@ -144,23 +154,34 @@ export function createApp(): express.Express {
     limits: { fileSize: 25 * 1024 * 1024 },
   });
 
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      models: getConfiguredGeminiModels(),
-    });
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await ensureDbReady();
+      res.json({
+        ok: true,
+        db: getDatabaseMode(),
+        models: getConfiguredGeminiModels(),
+      });
+    } catch (err) {
+      console.error('Healthcheck database error:', err);
+      res.status(503).json({
+        ok: false,
+        db: getDatabaseMode(),
+        error: 'La base de datos no está disponible.',
+      });
+    }
   });
 
-  app.get('/api/auth/status', (_req, res) => {
+  app.get('/api/auth/status', async (_req, res) => {
     try {
-      res.json(getAuthStatus());
+      res.json(await getAuthStatus());
     } catch (err) {
       console.error('Error checking auth status:', err);
       res.status(500).json({ error: 'No se pudo verificar el estado de autenticación.' });
     }
   });
 
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', async (req, res) => {
     try {
       const username = normalizeUsername(req.body?.username);
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -176,8 +197,8 @@ export function createApp(): express.Express {
         return;
       }
 
-      const user = setupInitialAdmin(username, password);
-      const token = createSession(user.id);
+      const user = await setupInitialAdmin(username, password);
+      const token = await createSession(user.id);
       res.status(201).json({ token, user });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'No se pudo configurar el administrador inicial.';
@@ -186,7 +207,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     try {
       const username = normalizeUsername(req.body?.username);
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -196,13 +217,13 @@ export function createApp(): express.Express {
         return;
       }
 
-      const user = authenticateUser(username, password);
+      const user = await authenticateUser(username, password);
       if (!user) {
         res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
         return;
       }
 
-      const token = createSession(user.id);
+      const token = await createSession(user.id);
       res.json({ token, user });
     } catch (err) {
       console.error('Error logging in:', err);
@@ -214,23 +235,28 @@ export function createApp(): express.Express {
     res.json({ user: req.authUser });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
-    if (req.authToken) {
-      revokeSessionToken(req.authToken);
+  app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (req.authToken) {
+        await revokeSessionToken(req.authToken);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Error logging out:', err);
+      res.status(500).json({ error: 'No se pudo cerrar la sesión.' });
     }
-    res.json({ ok: true });
   });
 
-  app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/users', requireAuth, requireAdmin, async (_req, res) => {
     try {
-      res.json({ users: listUsers() });
+      res.json({ users: await listUsers() });
     } catch (err) {
       console.error('Error listing users:', err);
       res.status(500).json({ error: 'No se pudo cargar la lista de usuarios.' });
     }
   });
 
-  app.post('/api/users', requireAuth, requireAdmin, (req, res) => {
+  app.post('/api/users', requireAuth, requireAdmin, async (req, res) => {
     try {
       const username = normalizeUsername(req.body?.username);
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -251,7 +277,7 @@ export function createApp(): express.Express {
         return;
       }
 
-      const created = createUserAccount({ username, password, role });
+      const created = await createUserAccount({ username, password, role });
       res.status(201).json({ user: created });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'No se pudo crear el usuario.';
@@ -260,7 +286,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.patch('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const targetId = Number(req.params.id);
       if (!Number.isInteger(targetId) || targetId <= 0) {
@@ -284,7 +310,7 @@ export function createApp(): express.Express {
         }
       }
 
-      const updated = updateUserAccount(targetId, { role: role ?? undefined, password }, req.authUser!.id);
+      const updated = await updateUserAccount(targetId, { role: role ?? undefined, password }, req.authUser!.id);
       if (!updated) {
         res.status(404).json({ error: 'Usuario no encontrado.' });
         return;
@@ -296,7 +322,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const targetId = Number(req.params.id);
       if (!Number.isInteger(targetId) || targetId <= 0) {
@@ -304,7 +330,7 @@ export function createApp(): express.Express {
         return;
       }
 
-      const deleted = deleteUserAccount(targetId, req.authUser!.id);
+      const deleted = await deleteUserAccount(targetId, req.authUser!.id);
       if (!deleted) {
         res.status(404).json({ error: 'Usuario no encontrado.' });
         return;
@@ -316,11 +342,10 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/entries', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/entries', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
-      const entries = listEntries(userId);
-      const stats = getStats(userId);
+      const [entries, stats] = await Promise.all([listEntries(userId), getStats(userId)]);
       res.json({ entries, stats });
     } catch (err) {
       console.error('Error listing entries:', err);
@@ -328,7 +353,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/entries', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/entries', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
       const { entryDate, title, hours, activities, technologies, keyLearning, rawTranscript, writingMode } =
@@ -338,7 +363,7 @@ export function createApp(): express.Express {
         return;
       }
       const todayIso = new Date().toISOString().slice(0, 10);
-      const created = createEntry(userId, {
+      const created = await createEntry(userId, {
         entryDate: typeof entryDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entryDate) ? entryDate : todayIso,
         title,
         hours: Number.isFinite(Number(hours)) ? Number(hours) : 0,
@@ -348,15 +373,15 @@ export function createApp(): express.Express {
         rawTranscript: typeof rawTranscript === 'string' ? rawTranscript : '',
         writingMode,
       });
-      const stats = getStats(userId);
+      const stats = await getStats(userId);
       res.status(201).json({ entry: created, stats });
     } catch (err) {
       console.error('Error creating entry:', err);
-      res.status(500).json({ error: 'No se pudo guardar la entrada en SQLite.' });
+      res.status(500).json({ error: 'No se pudo guardar la entrada en la base de datos.' });
     }
   });
 
-  app.put('/api/entries/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/entries/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
       const id = Number(req.params.id);
@@ -364,12 +389,12 @@ export function createApp(): express.Express {
         res.status(400).json({ error: 'Identificador de entrada inválido.' });
         return;
       }
-      const updated = updateEntry(userId, id, req.body ?? {});
+      const updated = await updateEntry(userId, id, req.body ?? {});
       if (!updated) {
         res.status(404).json({ error: 'Entrada no encontrada.' });
         return;
       }
-      const stats = getStats(userId);
+      const stats = await getStats(userId);
       res.json({ entry: updated, stats });
     } catch (err) {
       console.error('Error updating entry:', err);
@@ -377,7 +402,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.delete('/api/entries/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/entries/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
       const id = Number(req.params.id);
@@ -385,12 +410,12 @@ export function createApp(): express.Express {
         res.status(400).json({ error: 'Identificador de entrada inválido.' });
         return;
       }
-      const deleted = deleteEntry(userId, id);
+      const deleted = await deleteEntry(userId, id);
       if (!deleted) {
         res.status(404).json({ error: 'Entrada no encontrada.' });
         return;
       }
-      const stats = getStats(userId);
+      const stats = await getStats(userId);
       res.json({ deleted: true, stats });
     } catch (err) {
       console.error('Error deleting entry:', err);
@@ -398,11 +423,11 @@ export function createApp(): express.Express {
     }
   });
 
-  app.delete('/api/entries', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/entries', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
-      clearAllEntries(userId);
-      const stats = getStats(userId);
+      await clearAllEntries(userId);
+      const stats = await getStats(userId);
       res.json({ cleared: true, stats });
     } catch (err) {
       console.error('Error clearing entries:', err);
@@ -410,21 +435,22 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/settings', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
-      res.json({ settings: getSettings(userId), stats: getStats(userId) });
+      const [settings, stats] = await Promise.all([getSettings(userId), getStats(userId)]);
+      res.json({ settings, stats });
     } catch (err) {
       console.error('Error reading settings:', err);
       res.status(500).json({ error: 'No se pudo leer la configuración.' });
     }
   });
 
-  app.put('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/settings', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
-      const settings = updateSettings(userId, req.body ?? {});
-      const stats = getStats(userId);
+      const settings = await updateSettings(userId, req.body ?? {});
+      const stats = await getStats(userId);
       res.json({ settings, stats });
     } catch (err) {
       console.error('Error saving settings:', err);
@@ -444,7 +470,7 @@ export function createApp(): express.Express {
           ? req.body.entryDate
           : new Date().toISOString().slice(0, 10);
 
-      const settings = getSettings(req.authUser!.id);
+      const settings = await getSettings(req.authUser!.id);
       const transcript = await transcribeAudioBuffer(
         req.file.buffer,
         req.file.mimetype || 'audio/webm',
@@ -472,7 +498,7 @@ export function createApp(): express.Express {
           ? req.body.entryDate
           : new Date().toISOString().slice(0, 10);
 
-      const settings = getSettings(req.authUser!.id);
+      const settings = await getSettings(req.authUser!.id);
       const draft = await structureTranscript(text, settings, entryDate);
       res.json({ draft, transcript: text });
     } catch (err) {
@@ -490,8 +516,8 @@ export function createApp(): express.Express {
       const tech = typeof req.body?.tech === 'string' ? req.body.tech.trim() : 'all';
       const entryIds = parseEntryIds(req.body?.entryIds);
 
-      const settings = getSettings(userId);
-      const filtered = filterEntriesForExport(listEntries(userId), { fromDate, toDate, tech, entryIds });
+      const [settings, allEntries] = await Promise.all([getSettings(userId), listEntries(userId)]);
+      const filtered = filterEntriesForExport(allEntries, { fromDate, toDate, tech, entryIds });
       if (filtered.length === 0) {
         res.status(400).json({ error: 'No hay jornadas seleccionadas para resumir.' });
         return;
@@ -511,9 +537,9 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/export/markdown', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/export/markdown', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      handleMarkdownExport(
+      await handleMarkdownExport(
         req.authUser!.id,
         {
           fromDate: typeof req.query.from === 'string' ? req.query.from : undefined,
@@ -532,10 +558,10 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/export/markdown', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/export/markdown', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const body = req.body ?? {};
-      handleMarkdownExport(
+      await handleMarkdownExport(
         req.authUser!.id,
         {
           fromDate: typeof body.fromDate === 'string' ? body.fromDate : undefined,
@@ -558,9 +584,26 @@ export function createApp(): express.Express {
   return app;
 }
 
+function getLocalNetworkUrls(port: number): string[] {
+  const urls: string[] = [];
+  const interfaces = os.networkInterfaces();
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal) {
+        urls.push(`http://${info.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
 export async function startServer() {
+  await ensureDbReady();
   const app = createApp();
-  const PORT = Number(process.env.PORT) || 3000;
+  const rawPort = process.env.PORT?.trim();
+  const PORT = rawPort ? Number(rawPort) : 3000;
+  const HOST = process.env.HOST?.trim();
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -577,11 +620,33 @@ export async function startServer() {
     });
   }
 
-  return app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ambar server listening on http://0.0.0.0:${PORT}`);
-  });
+  const onListening = () => {
+    const localUrl = `http://${HOST && HOST !== '0.0.0.0' && HOST !== '::' ? HOST : 'localhost'}:${PORT}`;
+    console.log(`Ambar server listening on ${localUrl} (db: ${getDatabaseMode()})`);
+    if (!HOST || HOST === '0.0.0.0' || HOST === '::') {
+      for (const lanUrl of getLocalNetworkUrls(PORT)) {
+        console.log(`  Network: ${lanUrl}`);
+      }
+    }
+  };
+
+  const server = HOST ? app.listen(PORT, HOST, onListening) : app.listen(PORT, onListening);
+
+  const shutdown = () => {
+    server.close(() => {
+      closeDatabase();
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+
+  return server;
 }
 
 if (process.env.AMBAR_TEST_NO_LISTEN !== '1') {
-  startServer();
+  startServer().catch((err) => {
+    console.error('Failed to start Ambar server:', err);
+    process.exit(1);
+  });
 }

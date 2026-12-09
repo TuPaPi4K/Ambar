@@ -104,6 +104,18 @@ export function useAudioRecorder(): UseAudioRecorderResult {
         }
       };
 
+      recorder.onerror = () => {
+        chunksRef.current = [];
+        mediaRecorderRef.current = null;
+        cleanupMedia();
+        setIsRecording(false);
+        setError('Ocurrió un error al capturar el audio del micrófono. Intenta grabar nuevamente.');
+        if (stopResolveRef.current) {
+          stopResolveRef.current(null);
+          stopResolveRef.current = null;
+        }
+      };
+
       recorder.onstop = () => {
         const finalMime = recorder.mimeType || mimeType || 'audio/webm';
         const blob = chunksRef.current.length > 0 ? new Blob(chunksRef.current, { type: finalMime }) : null;
@@ -184,8 +196,27 @@ export function useAudioRecorder(): UseAudioRecorderResult {
     }
 
     return new Promise((resolve) => {
-      stopResolveRef.current = resolve;
-      recorder.stop();
+      let settled = false;
+      const finish = (blob: Blob | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(safetyTimer);
+        stopResolveRef.current = null;
+        resolve(blob);
+      };
+      const safetyTimer = window.setTimeout(() => {
+        cleanupMedia();
+        setIsRecording(false);
+        finish(null);
+      }, 3000);
+      stopResolveRef.current = finish;
+      try {
+        recorder.stop();
+      } catch {
+        cleanupMedia();
+        setIsRecording(false);
+        finish(null);
+      }
     });
   }, [cleanupMedia]);
 

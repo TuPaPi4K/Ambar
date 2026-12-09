@@ -6,30 +6,69 @@ type GeminiApiVersion = 'v1beta' | 'v1';
 interface ModelAttempt {
   model: string;
   apiVersion: GeminiApiVersion;
+  timeoutMs: number;
 }
 
 const DEFAULT_MAIN_MODEL = 'gemini-4-hydrogen';
 const DEFAULT_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+const DEFAULT_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
-export function getConfiguredGeminiModels(): { mainModel: string; transcribeModel: string } {
+export function getConfiguredGeminiModels(): {
+  mainModel: string;
+  transcribeModel: string;
+  fallbackModels: string[];
+} {
   const mainModel = process.env.GEMINI_MODEL?.trim() || DEFAULT_MAIN_MODEL;
   const transcribeModel = process.env.GEMINI_TRANSCRIBE_MODEL?.trim() || DEFAULT_TRANSCRIBE_MODEL;
-  return { mainModel, transcribeModel };
+  const customFallbacks = process.env.GEMINI_FALLBACK_MODELS?.trim();
+  const fallbackModels = customFallbacks
+    ? customFallbacks
+        .split(',')
+        .map((m) => m.trim())
+        .filter(Boolean)
+    : [...DEFAULT_FALLBACK_MODELS];
+  return { mainModel, transcribeModel, fallbackModels };
 }
 
-function getMainModelAttempts(): ModelAttempt[] {
-  const { mainModel } = getConfiguredGeminiModels();
-  const attempts: ModelAttempt[] = [
-    { model: mainModel, apiVersion: 'v1' },
-    { model: mainModel, apiVersion: 'v1beta' },
-  ];
-  if (mainModel !== DEFAULT_MAIN_MODEL) {
-    attempts.push(
-      { model: DEFAULT_MAIN_MODEL, apiVersion: 'v1' },
-      { model: DEFAULT_MAIN_MODEL, apiVersion: 'v1beta' }
-    );
+function uniqueModelList(models: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of models) {
+    if (!m || seen.has(m)) continue;
+    seen.add(m);
+    out.push(m);
   }
-  return attempts;
+  return out;
+}
+
+function getTextModelAttempts(): ModelAttempt[] {
+  const { mainModel, fallbackModels } = getConfiguredGeminiModels();
+  const orderedModels = uniqueModelList([
+    mainModel,
+    ...(mainModel !== DEFAULT_MAIN_MODEL ? [DEFAULT_MAIN_MODEL] : []),
+    ...fallbackModels,
+  ]);
+  return orderedModels.map((model, idx) => ({
+    model,
+    apiVersion: 'v1',
+    timeoutMs: idx === 0 ? 15_000 : 20_000,
+  }));
+}
+
+function getAudioTranscribeAttempts(): ModelAttempt[] {
+  const { mainModel, transcribeModel, fallbackModels } = getConfiguredGeminiModels();
+  const orderedModels = uniqueModelList([
+    transcribeModel,
+    mainModel,
+    ...(mainModel !== DEFAULT_MAIN_MODEL ? [DEFAULT_MAIN_MODEL] : []),
+    ...fallbackModels,
+  ]);
+  return orderedModels.map((model, idx) => ({
+    model,
+    // Multimodal audio + text array input in Interactions API requires v1beta
+    apiVersion: 'v1beta',
+    timeoutMs: idx === 0 ? 25_000 : 25_000,
+  }));
 }
 
 function resolveApiKey(): string {
@@ -63,15 +102,84 @@ function getAiClient(apiVersion: GeminiApiVersion = 'v1'): GoogleGenAI {
   });
 }
 
-function isModelOrVersionFallbackError(err: unknown): boolean {
-  const maybeErr = err as { status?: number; message?: string } | null;
-  if (maybeErr?.status === 404) return true;
-  const msg = maybeErr?.message ?? (err instanceof Error ? err.message : String(err));
+function extractErrorMeta(err: unknown): { status?: number; codeStatus?: string; message: string } {
+  const maybeErr = err as { status?: number; name?: string; message?: string } | null;
+  const rawMessage = maybeErr?.message ?? (err instanceof Error ? err.message : String(err || ''));
+  let status = maybeErr?.status;
+  let codeStatus: string | undefined;
+  let message = rawMessage;
+
+  const jsonStart = rawMessage.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const payload = JSON.parse(rawMessage.slice(jsonStart)) as {
+        error?: { code?: number; message?: string; status?: string };
+      };
+      if (payload?.error) {
+        status = payload.error.code ?? status;
+        codeStatus = payload.error.status;
+        message = payload.error.message || message;
+      }
+    } catch {
+      // Keep original message if not JSON
+    }
+  }
+
+  return { status, codeStatus, message };
+}
+
+export function isVersionMismatchError(err: unknown): boolean {
+  const { status, codeStatus, message } = extractErrorMeta(err);
   return (
-    msg.includes('NOT_FOUND') ||
-    msg.includes('"code":404') ||
-    msg.includes('is not found for API version') ||
-    msg.includes('not supported')
+    status === 404 ||
+    codeStatus === 'NOT_FOUND' ||
+    message.includes('NOT_FOUND') ||
+    message.includes('"code":404') ||
+    message.includes('is not found for API version') ||
+    message.includes('available in v1beta') ||
+    message.includes('not supported')
+  );
+}
+
+export function shouldFallbackGeminiError(err: unknown): boolean {
+  const { status, codeStatus, message } = extractErrorMeta(err);
+  if (
+    status === 403 ||
+    codeStatus === 'PERMISSION_DENIED' ||
+    message.includes('API_KEY_INVALID') ||
+    message.includes('API key not valid') ||
+    message.includes('GEMINI_API_KEY')
+  ) {
+    return false;
+  }
+
+  if (isVersionMismatchError(err)) return true;
+
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+
+  if (
+    codeStatus === 'UNAVAILABLE' ||
+    codeStatus === 'RESOURCE_EXHAUSTED' ||
+    codeStatus === 'DEADLINE_EXCEEDED' ||
+    codeStatus === 'INTERNAL'
+  ) {
+    return true;
+  }
+
+  const lower = message.toLowerCase();
+  const errName = (err as { name?: string } | null)?.name ?? '';
+  return (
+    errName === 'RequestTimeoutError' ||
+    errName === 'TimeoutError' ||
+    lower.includes('high demand') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed')
   );
 }
 
@@ -84,24 +192,42 @@ async function createInteractionWithFallback(
   let lastError: unknown;
   for (let i = 0; i < attempts.length; i++) {
     const attempt = attempts[i];
-    try {
-      const ai = getAiClient(attempt.apiVersion);
-      return await ai.interactions.create({
-        ...buildRequest(attempt),
-        model: attempt.model,
-        store: false,
-      });
-    } catch (err) {
-      lastError = err;
-      const hasNext = i < attempts.length - 1;
-      if (hasNext && isModelOrVersionFallbackError(err)) {
-        console.warn(
-          `Gemini model ${attempt.model} (${attempt.apiVersion}) unavailable, trying fallback...`
+    const versionsToTry: GeminiApiVersion[] =
+      attempt.apiVersion === 'v1' ? ['v1', 'v1beta'] : [attempt.apiVersion];
+
+    for (let v = 0; v < versionsToTry.length; v++) {
+      const apiVersion = versionsToTry[v];
+      try {
+        const ai = getAiClient(apiVersion);
+        return await ai.interactions.create(
+          {
+            ...buildRequest({ ...attempt, apiVersion }),
+            model: attempt.model,
+            store: false,
+          },
+          {
+            timeout_ms: attempt.timeoutMs,
+            retries: { strategy: 'none' },
+          }
         );
-        continue;
+      } catch (err) {
+        lastError = err;
+        const canRetryBetaForSameModel = v < versionsToTry.length - 1 && isVersionMismatchError(err);
+        if (canRetryBetaForSameModel) {
+          console.warn(`Gemini model ${attempt.model} failed on ${apiVersion}, retrying on v1beta...`);
+          continue;
+        }
+        break;
       }
-      throw err;
     }
+
+    const hasNextModel = i < attempts.length - 1;
+    if (hasNextModel && shouldFallbackGeminiError(lastError)) {
+      const { message } = extractErrorMeta(lastError);
+      console.warn(`Gemini model ${attempt.model} failed (${message.slice(0, 120)}), switching to fallback model...`);
+      continue;
+    }
+    throw lastError;
   }
   throw lastError;
 }
@@ -110,29 +236,9 @@ export function formatGeminiError(
   err: unknown,
   fallbackMessage = 'Error al comunicarse con Gemini.'
 ): { status: number; message: string } {
-  const rawMessage = err instanceof Error ? err.message : String(err || fallbackMessage);
-  if (rawMessage.includes('GEMINI_API_KEY')) {
-    return { status: 503, message: rawMessage };
-  }
-
-  let parsedCode: number | undefined = (err as { status?: number } | null)?.status;
-  let parsedStatus: string | undefined;
-  let parsedMessage = rawMessage;
-
-  const jsonStart = rawMessage.indexOf('{');
-  if (jsonStart >= 0) {
-    try {
-      const payload = JSON.parse(rawMessage.slice(jsonStart)) as {
-        error?: { code?: number; message?: string; status?: string };
-      };
-      if (payload?.error) {
-        parsedCode = payload.error.code ?? parsedCode;
-        parsedStatus = payload.error.status;
-        parsedMessage = payload.error.message || parsedMessage;
-      }
-    } catch {
-      // Keep original message if not JSON
-    }
+  const { status: parsedCode, codeStatus: parsedStatus, message: parsedMessage } = extractErrorMeta(err);
+  if (parsedMessage.includes('GEMINI_API_KEY')) {
+    return { status: 503, message: parsedMessage };
   }
 
   if (
@@ -150,7 +256,33 @@ export function formatGeminiError(
   if (parsedCode === 429 || parsedStatus === 'RESOURCE_EXHAUSTED') {
     return {
       status: 429,
-      message: `Se alcanzó el límite de cuota de Gemini (429). Revisa tu plan o clave. (${parsedMessage})`,
+      message: `Se alcanzó el límite de cuota de Gemini (429). Revisa tu plan o intenta en unos momentos. (${parsedMessage})`,
+    };
+  }
+
+  if (
+    parsedCode === 503 ||
+    parsedStatus === 'UNAVAILABLE' ||
+    parsedMessage.toLowerCase().includes('high demand')
+  ) {
+    return {
+      status: 503,
+      message:
+        'Los modelos de Gemini están experimentando alta demanda temporal en este momento. Intenta de nuevo en unos segundos.',
+    };
+  }
+
+  const errName = (err as { name?: string } | null)?.name ?? '';
+  if (
+    parsedCode === 504 ||
+    parsedStatus === 'DEADLINE_EXCEEDED' ||
+    errName === 'RequestTimeoutError' ||
+    errName === 'TimeoutError' ||
+    parsedMessage.toLowerCase().includes('timed out')
+  ) {
+    return {
+      status: 504,
+      message: 'Gemini tardó demasiado en responder. Intenta de nuevo en unos segundos.',
     };
   }
 
@@ -208,14 +340,8 @@ export async function transcribeAudioBuffer(
 ): Promise<string> {
   const mimeType = normalizeMimeType(rawMimeType);
   const base64Audio = audioBuffer.toString('base64');
-  const { transcribeModel } = getConfiguredGeminiModels();
 
-  const attempts: ModelAttempt[] = [
-    { model: transcribeModel, apiVersion: 'v1beta' },
-    ...getMainModelAttempts(),
-  ];
-
-  const interaction = await createInteractionWithFallback(attempts, (attempt) => {
+  const interaction = await createInteractionWithFallback(getAudioTranscribeAttempts(), (attempt) => {
     const isDedicatedTranscribe = attempt.model.includes('transcribe');
     if (isDedicatedTranscribe) {
       return {
@@ -246,6 +372,9 @@ export async function transcribeAudioBuffer(
           text: TRANSCRIPTION_PROMPT,
         },
       ],
+      generation_config: {
+        thinking_level: 'low',
+      },
     };
   });
 
@@ -306,9 +435,12 @@ export async function structureTranscript(
     'Si el usuario menciona cuántas horas trabajó, usa ese número decimal exacto en "hours" (por ejemplo 6.5). Si no menciona horas, devuelve 0 sin inventar una jornada.',
   ].filter(Boolean);
 
-  const interaction = await createInteractionWithFallback(getMainModelAttempts(), () => ({
+  const interaction = await createInteractionWithFallback(getTextModelAttempts(), () => ({
     input: `Relato de la jornada:\n"""\n${transcript}\n"""`,
     system_instruction: systemParts.join('\n\n'),
+    generation_config: {
+      thinking_level: 'low',
+    },
     response_format: {
       type: 'text',
       mime_type: 'application/json',
@@ -376,7 +508,7 @@ export async function generateExecutiveSummary(params: {
     .filter(Boolean)
     .join(' | ');
 
-  const interaction = await createInteractionWithFallback(getMainModelAttempts(), () => ({
+  const interaction = await createInteractionWithFallback(getTextModelAttempts(), () => ({
     input: `${contextLines ? `${contextLines}\n\n` : ''}Registros de la bitácora:\n\n${digest}`,
     system_instruction:
       'Eres el redactor de informes de pasantías de Ambar. Redacta un Resumen Ejecutivo claro y profesional en español ' +
@@ -384,6 +516,9 @@ export async function generateExecutiveSummary(params: {
       'Usa exactamente este formato limpio en texto/Markdown sencillo:\n' +
       '1. Un párrafo breve (3-4 líneas) sintetizando el avance global y foco técnico del período.\n' +
       '2. Una lista de 3 viñetas con "- " destacando los logros técnicos y aprendizajes clave consolidados.',
+    generation_config: {
+      thinking_level: 'low',
+    },
   }));
 
   const summary = (interaction.output_text ?? '').trim();

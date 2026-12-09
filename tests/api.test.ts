@@ -41,6 +41,9 @@ describe('Ambar Express API, user roles, and RBAC', () => {
   it('requires authentication, handles initial admin setup, enforces admin-only user management, and scopes entries per user', async () => {
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as { ok: boolean; db: string };
+    assert.equal(health.ok, true);
+    assert.equal(health.db, 'memory');
 
     const statusBefore = (await (await fetch(`${baseUrl}/api/auth/status`)).json()) as {
       needsSetup: boolean;
@@ -165,6 +168,23 @@ describe('Ambar Express API, user roles, and RBAC', () => {
     const mdPayload = (await mdRes.json()) as { markdown: string; totalEntries: number };
     assert.equal(mdPayload.totalEntries, 1);
     assert.match(mdPayload.markdown, /Configuración de SQLite/);
+
+    // Update entry and verify stats recalculate
+    const updateEntryRes = await fetch(`${baseUrl}/api/entries/${createdPayload.entry.id}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ hours: 7.25 }),
+    });
+    assert.equal(updateEntryRes.status, 200);
+    const updatedPayload = (await updateEntryRes.json()) as {
+      entry: { hours: number };
+      stats: { totalHours: number };
+    };
+    assert.equal(updatedPayload.entry.hours, 7.25);
+    assert.equal(updatedPayload.stats.totalHours, 7.25);
 
     // Delete entry
     const delRes = await fetch(`${baseUrl}/api/entries/${createdPayload.entry.id}`, {

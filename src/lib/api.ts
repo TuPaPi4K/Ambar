@@ -19,11 +19,32 @@ function withAuthHeaders(headers?: HeadersInit): Headers {
   return next;
 }
 
-async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  return fetch(input, {
-    ...init,
-    headers: withAuthHeaders(init.headers),
-  });
+async function apiFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 25_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timerId = window.setTimeout(() => controller.abort(), timeoutMs);
+  if (init.signal) {
+    if (init.signal.aborted) controller.abort();
+    else init.signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+      headers: withAuthHeaders(init.headers),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('La solicitud tardó demasiado en responder. Verifica tu conexión e intenta de nuevo.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timerId);
+  }
 }
 
 async function handleJson<T>(res: Response, notifyUnauthorized = true): Promise<T> {
@@ -188,10 +209,14 @@ export async function transcribeAudio(
   formData.append('audio', audioBlob, `nota-voz.${ext}`);
   formData.append('entryDate', entryDate);
 
-  const res = await apiFetch('/api/ai/transcribe', {
-    method: 'POST',
-    body: formData,
-  });
+  const res = await apiFetch(
+    '/api/ai/transcribe',
+    {
+      method: 'POST',
+      body: formData,
+    },
+    65_000
+  );
   return handleJson(res);
 }
 
@@ -199,11 +224,15 @@ export async function structureTextNote(
   text: string,
   entryDate: string
 ): Promise<{ draft: DraftEntry; transcript: string }> {
-  const res = await apiFetch('/api/ai/structure-text', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, entryDate }),
-  });
+  const res = await apiFetch(
+    '/api/ai/structure-text',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, entryDate }),
+    },
+    65_000
+  );
   return handleJson(res);
 }
 
@@ -230,10 +259,14 @@ export async function generateExecutiveSummary(params: {
   tech?: string;
   entryIds?: number[];
 }): Promise<{ summary: string }> {
-  const res = await apiFetch('/api/ai/executive-summary', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
+  const res = await apiFetch(
+    '/api/ai/executive-summary',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    65_000
+  );
   return handleJson(res);
 }
